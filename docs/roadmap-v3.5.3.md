@@ -1,6 +1,6 @@
 # v3.5.3 收口与清理路线图
 
-状态：**已审阅通过（2026-11-29 Asia/Shanghai）**。FaFa 复审通过，Mini 审阅通过。正式文件路径为 `docs/roadmap-v3.5.3.md`。创建日期：2026-11-29（Asia/Shanghai）。本轮已授权将本文件与 D1–D4 文档清理一并写入 `main`；不升 `version.py`、不打 tag、不移动已发布的 `v3.5.2`。
+状态：**已审阅通过（2026-11-29 Asia/Shanghai）**。FaFa 复审通过，Mini 审阅通过。正式文件路径为 `docs/roadmap-v3.5.3.md`。创建日期：2026-11-29（Asia/Shanghai）。**docs-only 前置 D1–D4 已完成**，于 2026-11-29（Asia/Shanghai）合入 `main`，提交 `460e792`（全 SHA：`460e79209096f49999db56b39f9f64235ea5140f`）。`version.py` 仍为 3.5.2；注释标签 `v3.5.2` 未移动，仍指向 `16ef86e`。P1 / P2 尚未开始。
 
 - **审阅基线**：
   - 审阅时分支与 `HEAD`：`main` @ `84578dacb438b1f5e272709af930d97547961918`（工作区干净）
@@ -48,24 +48,26 @@
 
 ### 总览表
 
-| 编号 | 分组 | 优先级 | 主题 | 是否改代码/配置 | 备注 |
-|---|---|---|---|---|---|
-| D1 | A 文档前置 | **P0** | 修正路线图与 Agent 协作导航指针（`AGENTS.md` / `README.md` / `roadmap-v3.5.2.md`） | 仅文档 | 防后续会话误判版本的最高风险项 |
-| D2 | A 文档前置 | **P0** | 消除 `README.md` Public Beta 标签与 `CHANGELOG.md` 错位 `[Unreleased]` | 仅文档 | 不删任何历史；归位后必须在文件最上方新建 `[Unreleased]` 记录本次文档纠正 |
-| D3 | A 文档前置 | **P0** | 修正 `docs/user-guide.md` 锁速自相矛盾、启动器确认差异与安装包示例说明 | 仅文档 | 只改用户指南，不改 `启动.bat` / `启动.command`，不改运行期锁速行为 |
-| P1 | B 产品遗留 | **P0** | 消除全新安装被 `configs/scenarios.json` 静默注入烟草测试方案的污染 | 配置/代码 + 单测 | 兑现 v3.5.0「新建默认无烟草工序」承诺 |
-| D4 | A 文档前置 | **P1** | 对齐 `CONTRIBUTING.md`、Bug 模板、`ui-a-spec.md` 归档头与审慎处理 `logs.md` | 仅文档 | `logs.md` 默认原地更新，不草率删除 |
-| P2 | B 已证实 UX | **P1** | 错误弹窗与 `utils.py` 说明对齐真实用户目录日志路径（`LOG_FILE`）；`main.py` 兜底保留原生 `messagebox` | 少量代码 + 单测 | 修复打包版排障找不到日志的真实痛点；本轮 docs-only 不动代码 |
-| C1 | C 随车清理 | **P2** | 清理 3 处无引用低风险死文件（旧合成截图、重复 JPG 二维码、死 `ui_config.json`） | 删除死资源 | 保留 `utils.py` 既有测试接口 |
-| C2 | C 随车清理 | **P2** | 清理 `requirements.txt` 矛盾注释与 `.spec` 过时头部注释 | 注释清理 | 不改依赖约束与打包逻辑 |
-| C3 | C 随车清理 | **P2（可选）** | `packaging.yml` 源码 zip 排除 `docs/design/` | CI 1 行调整 | 仅源码 zip 排除，仓库内保留历史设计稿 |
-| D5 | A 文档前置 | **P2（可选）** | `README.md` 主截图替换为当前 `main` 新拍实机截图 | 新增截图 + 文档 | 保留 `v3.5.0-modern-main.png` 供旧路线图引用 |
+| 编号 | 分组 | 优先级 | 主题 | 是否改代码/配置 | 状态 | 备注 |
+|---|---|---|---|---|---|---|
+| D1 | A 文档前置 | **P0** | 修正路线图与 Agent 协作导航指针（`AGENTS.md` / `README.md` / `roadmap-v3.5.2.md`） | 仅文档 | **已完成（`460e792`）** | 防后续会话误判版本的最高风险项 |
+| D2 | A 文档前置 | **P0** | 消除 `README.md` Public Beta 标签与 `CHANGELOG.md` 错位 `[Unreleased]` | 仅文档 | **已完成（`460e792`）** | 不删任何历史；归位后必须在文件最上方新建 `[Unreleased]` 记录本次文档纠正 |
+| D3 | A 文档前置 | **P0** | 修正 `docs/user-guide.md` 锁速自相矛盾、启动器确认差异与安装包示例说明 | 仅文档 | **已完成（`460e792`）** | 只改用户指南，不改 `启动.bat` / `启动.command`，不改运行期锁速行为 |
+| P1 | B 产品遗留 | **P0** | 消除全新安装被 `configs/scenarios.json` 静默注入烟草测试方案的污染 | 配置/代码 + 单测 | **未开始** | 兑现 v3.5.0「新建默认无烟草工序」承诺 |
+| D4 | A 文档前置 | **P1** | 对齐 `CONTRIBUTING.md`、Bug 模板、`ui-a-spec.md` 归档头与审慎处理 `logs.md` | 仅文档 | **已完成（`460e792`）** | `logs.md` 默认原地更新，不草率删除 |
+| P2 | B 已证实 UX | **P1** | 错误弹窗与 `utils.py` 说明对齐真实用户目录日志路径（`LOG_FILE`）；`main.py` 兜底保留原生 `messagebox` | 少量代码 + 单测 | **未开始** | 修复打包版排障找不到日志的真实痛点；本轮 docs-only 不动代码 |
+| C1 | C 随车清理 | **P2** | 清理 3 处无引用低风险死文件（旧合成截图、重复 JPG 二维码、死 `ui_config.json`） | 删除死资源 | **未开始** | 保留 `utils.py` 既有测试接口 |
+| C2 | C 随车清理 | **P2** | 清理 `requirements.txt` 矛盾注释与 `.spec` 过时头部注释 | 注释清理 | **未开始** | 不改依赖约束与打包逻辑 |
+| C3 | C 随车清理 | **P2（可选）** | `packaging.yml` 源码 zip 排除 `docs/design/` | CI 1 行调整 | **未开始（可选）** | 仅源码 zip 排除，仓库内保留历史设计稿 |
+| D5 | A 文档前置 | **P2（可选）** | `README.md` 主截图替换为当前 `main` 新拍实机截图 | 新增截图 + 文档 | **未开始（可选）** | 保留 `v3.5.0-modern-main.png` 供旧路线图引用 |
 
 ---
 
 ### 分组 A：文档与协作契约纠偏（可作 docs-only 前置清理）
 
 #### D1（P0）：修正路线图与 Agent 协作导航指针
+
+- **状态：已完成，`460e792`，2026-11-29。**
 
 - **依据与证据**：
   - `AGENTS.md:105-110` 的 `Active Development Roadmap` 仍写 `v3.5.0 scope, implementation status, validation and handoff: docs/roadmap-v3.5.0.md` 并要求继续前先读该文件；且 `AGENTS.md:33` 仅写 CI 跑 macOS、`AGENTS.md:61` 写核心覆盖率目标 80%（实际 `.github/workflows/ci.yml:15,37-41` 为 `macos-latest` + `windows-latest` 双平台、11 模块 `--cov-fail-under=85`）。
@@ -80,6 +82,8 @@
 
 #### D2（P0）：消除 `README.md` Public Beta 标签与 `CHANGELOG.md` 错位 `[Unreleased]`
 
+- **状态：已完成，`460e792`，2026-11-29。**
+
 - **依据与证据**：
   - `README.md:27` 仍写 `当前源码版本为 **v3.5.2 Public Beta**`，但同句后半段及 GitHub Releases 均已存在正式非预发布版 `v3.5.2`。
   - `CHANGELOG.md:31-59` 存在错位的 `## [Unreleased]` 区块，夹在 `## [3.5.2] - 2026-11-29`（L6）与 `## [3.5.1] - 2026-11-01`（L60）之间；其中条目（液体批次只读摘要、IE 边界、主界面计算本班结果、预计/本次、运行中可调速等）均属于已随 `v3.5.1` 发布的 PR #4 / PR #5。
@@ -91,6 +95,8 @@
   - `README.md` 不再出现过期「Public Beta」；`CHANGELOG.md` 严格符合 Keep a Changelog 版本倒序：所有 PR #4 / #5 / #6 条目完整保留在 `[3.5.1]` 下；文件最上方有且仅有一处 `[Unreleased]`，用于记录尚未随正式版本发布的改动。
 
 #### D3（P0）：消除 `docs/user-guide.md` 内部及与代码的口径矛盾
+
+- **状态：已完成，`460e792`，2026-11-29。**
 
 - **依据与证据**：
   - **锁速自相矛盾**：`docs/user-guide.md:167`（FAQ「为什么不能编辑工序？」）写「`仿真运行时会锁定编辑、速度调整和画布拖拽`」，与同文件 L58（「`运行中可以改速度，不改变计算口径`」）及实际代码 `e_pod_line_simulator/src/gui_main.py:1272-1285`（`_lock_configuration` 不禁用速度控件）直接冲突。
@@ -104,6 +110,8 @@
   - `docs/user-guide.md` 内部无自相矛盾，且锁速、启动器、示例入口与现行代码及打包产物完全吻合。
 
 #### D4（P1）：对齐贡献指南、Issue 模板、历史设计稿归档头与审慎处理 `logs.md`
+
+- **状态：已完成，`460e792`，2026-11-29。**
 
 - **依据与证据**：
   - `CONTRIBUTING.md:35-41` 覆盖率示例仅列 5 个模块且无 `--cov-fail-under=85`，落后于 `ci.yml:37-41`（11 模块 + 85% 硬门禁）。
@@ -198,7 +206,7 @@
 
 ## 四、过期文档与规则资产处置方案
 
-下表汇总过期文档与规则的处理策略。**D1–D4（含本路线图入库）已批准随 docs-only 前置提交合入 `main`**；P1 / P2 与随车清理按已决定节奏在其后跟进。
+下表汇总过期文档与规则的处理策略。**D1–D4（含本路线图入库）已完成**，已随 docs-only 前置提交 `460e792`（全 SHA：`460e79209096f49999db56b39f9f64235ea5140f`）合入 `main`；P1 / P2 与随车清理按已决定节奏在其后跟进，**尚未开始**。
 
 | 路径 | 处置方式 | 具体边界与注意事项 |
 |---|---|---|
@@ -284,3 +292,4 @@ python -m pytest tests -q \
 - 2026-11-29（Asia/Shanghai）：由 `agy` 基于只读仓库核验（`main` `84578da`，tag `v3.5.2` `16ef86e`，工作区干净）、结构与文档审阅报告及逐文件独立复核，草拟 v3.5.3 路线图提案。当时尚未写入仓库、未变更源码或版本文件。
 - 2026-11-29（Asia/Shanghai）：FaFa 复审通过（收紧「删除 `logs.md`」与把 `scenarios.json` 当成死文档随手删除等建议）；Mini 审阅通过，并作出第六节五项决定。正式文件定为 `docs/roadmap-v3.5.3.md`。
 - 2026-11-29（Asia/Shanghai）：按选项 1 将本路线图与 D1–D4 文档清理一并写入 `main`（不升版本、不打 tag、不移动 `v3.5.2`，不启动 P1 / P2 代码改动）。P1 应在文档前置落地后尽快跟进。
+- 2026-11-29（Asia/Shanghai）：**D1–D4 已完成**。docs-only 前置合入 `main`，提交全 SHA `460e79209096f49999db56b39f9f64235ea5140f`（短 SHA `460e792`），父提交 `84578dacb438b1f5e272709af930d97547961918`（`84578da`）。该提交包含 10 个文件：新增 `docs/roadmap-v3.5.3.md`，并修改 `AGENTS.md`、`README.md`、`CHANGELOG.md`、`docs/roadmap-v3.5.2.md`、`docs/user-guide.md`、`CONTRIBUTING.md`、`.github/ISSUE_TEMPLATE/bug_report.yml`、`docs/design/ui-a-spec.md`、`logs.md`。`e_pod_line_simulator/src/version.py` 仍为 `3.5.2`；注释标签 `v3.5.2` 仍指向 `16ef86e12fd341abe12735b20c0ae885a7631ddf`。未改源码、启动器、打包或测试。P1 / P2 尚未开始。
