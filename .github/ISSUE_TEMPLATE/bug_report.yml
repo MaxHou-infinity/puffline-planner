@@ -11,7 +11,7 @@ body:
     attributes:
       label: 应用版本
       description: 可在“帮助 → 关于”或下载文件名中查看。
-      placeholder: 例如 v3.3.2
+      placeholder: 例如 v3.5.2
     validations:
       required: true
   - type: dropdown

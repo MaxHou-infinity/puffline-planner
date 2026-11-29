@@ -30,7 +30,7 @@ python run.py
 python -m pytest tests -q
 ```
 
-CI uses Python 3.12 on macOS and runs the complete pytest suite. The declared
+CI uses Python 3.12 on macOS and Windows, and runs the complete pytest suite. The declared
 runtime minimum is Python 3.8+.
 
 For a local PyInstaller build:
@@ -58,7 +58,10 @@ Windows and macOS release packages are also built by
 - Add focused tests for new behavior and regression tests for bug fixes.
 - Run `python -m pytest tests -q` before claiming completion.
 - For changes to models, simulation, scenarios, reports, or utilities, inspect
-  coverage with `pytest-cov`; the target for core modules is at least 80%.
+  coverage with `pytest-cov`. CI gates 11 core modules (`src.models`,
+  `src.simulation`, `src.hr_planning`, `src.optimizer`, `src.sensitivity`,
+  `src.scenario_manager`, `src.history`, `src.reporting`, `src.utils`,
+  `src.glossary`, `src.version`) at `--cov-fail-under=85`.
 - UI changes require both relevant automated checks and a manual launch check
   when the environment supports Tkinter.
 
@@ -104,7 +107,10 @@ Windows and macOS release packages are also built by
 
 ## Active Development Roadmap
 
-- v3.5.0 scope, implementation status, validation and handoff: `docs/roadmap-v3.5.0.md`.
+- Current plan: `docs/roadmap-v3.5.3.md` (v3.5.3 close-out and cleanup; reviewed
+  and approved 2026-11-29).
 - Read that roadmap before continuing this version. Update its checklist and dated
   process log after each implementation or verification stage; keep incomplete
   validation and deferred capabilities explicit.
+- Historical roadmaps (`docs/roadmap-v3.5.0.md`, `docs/roadmap-v3.5.2.md`) remain
+  as archives and should not be treated as the active plan.

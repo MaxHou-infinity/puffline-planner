@@ -35,10 +35,17 @@ python -m pytest tests -q
 python -m pytest tests \
   --cov=src.models \
   --cov=src.simulation \
+  --cov=src.hr_planning \
+  --cov=src.optimizer \
+  --cov=src.sensitivity \
   --cov=src.scenario_manager \
+  --cov=src.history \
   --cov=src.reporting \
   --cov=src.utils \
-  --cov-report=term-missing
+  --cov=src.glossary \
+  --cov=src.version \
+  --cov-report=term-missing \
+  --cov-fail-under=85
 ```
 
 请为新增行为补充测试；修复 Bug 时，优先添加能够重现问题的回归测试。

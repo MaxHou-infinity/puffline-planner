@@ -24,7 +24,7 @@ PuffLine Planner 是面向 IE 的产线预评估工具，不是 PMC 排产或 MR
 
 主路径是：打开配置 → **计算本班结果** → 看瓶颈与报告。墙钟动画（「开始仿真」）是可选演示，不改变计算口径。
 
-> 当前源码版本为 **v3.5.2 Public Beta**（交互与视觉体验优化）；已上架桌面安装包见 [Releases 页面（v3.5.2 / latest）](https://github.com/MaxHou-infinity/puffline-planner/releases/latest)。仿真结果用于方案预评估，不替代现场测时、工艺验证、质量验证或法规合规判断。
+> 当前源码版本为 **v3.5.2**（交互与视觉体验优化）；已上架桌面安装包见 [Releases 页面（v3.5.2 / latest）](https://github.com/MaxHou-infinity/puffline-planner/releases/latest)。仿真结果用于方案预评估，不替代现场测时、工艺验证、质量验证或法规合规判断。
 
 ![v3.5.0 清爽专业桌面界面](docs/images/v3.5.0-modern-main.png)
 
@@ -64,7 +64,7 @@ v3.5.2 面向消费类硬件装配的产能与人力方案预评估。通用合�
 
 暂不支持多分支汇合、混线产品路由、共享人机资源、凑批老化或独立返修路线。
 单位设置只改变标签，不执行件/箱换算或质量/体积换算。
-开发范围、阶段记录和验证见 [v3.5.0 路线图](docs/roadmap-v3.5.0.md)。
+版本记录见 [更新日志](CHANGELOG.md)；现行开发计划见 [v3.5.3 路线图](docs/roadmap-v3.5.3.md)。v3.5.0 的历史开发记录仍可查阅 [v3.5.0 路线图](docs/roadmap-v3.5.0.md)。
 
 ## 当前版本功能特点
 
