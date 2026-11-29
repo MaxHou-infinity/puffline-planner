@@ -18,7 +18,7 @@ import os
 import webbrowser
 import copy
 import math
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, filedialog
 from typing import List, Optional, Callable, Dict, Any
 
 from src.models import (
@@ -44,6 +44,7 @@ from src.theme import (
     resolve_font_family,
     show_toast,
 )
+from src.ui_controls import cn_messagebox as messagebox, style_text_widget
 from src.glossary import GLOSSARY
 from src.version import (
     BUG_REPORT_URL,
@@ -105,7 +106,7 @@ def format_effective_takt(station) -> str:
 
 def capacity_heading(unit: str) -> str:
     """窄工序列表用短表头，避免「产能」被列宽裁掉。"""
-    text = str(unit or "颗").strip() or "颗"
+    text = str(unit or "件").strip() or "件"
     if len(text) <= 2:
         return f"产能/{text}"
     return "产能"
@@ -126,7 +127,7 @@ def station_column_spec() -> dict:
     }
 
 
-def apply_station_columns(tree, unit: str = "颗") -> None:
+def apply_station_columns(tree, unit: str = "件") -> None:
     """按同一套锚点和列宽摆工序表。
 
     ``#0`` 是树形展开列。``show='headings'`` 时它仍可能占默认宽度，
@@ -168,6 +169,88 @@ def place_dialog_on_screen(
     x = max(0, (screen_w - width) // 2)
     y = max(0, (screen_h - height) // 2)
     return width, height, x, y
+
+
+def _place_dialog(
+    dialog: tk.Toplevel,
+    req_w: int,
+    req_h: int,
+    *,
+    min_w: int = 360,
+    min_h: int = 220,
+) -> None:
+    """按屏幕边界夹紧并居中显示对话框，避免小屏裁切或负坐标。"""
+    dialog.update_idletasks()
+    width, height, x, y = place_dialog_on_screen(
+        dialog.winfo_screenwidth(),
+        dialog.winfo_screenheight(),
+        req_w,
+        req_h,
+        min_w=min_w,
+        min_h=min_h,
+    )
+    dialog.geometry(f"{width}x{height}+{x}+{y}")
+
+
+ALERT_SEVERITY_LABELS = {
+    "critical": "严重",
+    "warning": "警告",
+    "info": "信息",
+}
+
+
+def format_alert_entry(alert: Alert) -> str:
+    """格式化单条分析提醒为纯中文文本，消除英文 [CRITICAL]/[WARNING]/[INFO]。"""
+    time_str = f"{alert.timestamp_minutes:.1f}分钟"
+    icon = ALERT_ICONS.get(alert.severity, "•")
+    level = ALERT_SEVERITY_LABELS.get(alert.severity, "提醒")
+    text = f"[{time_str}] {icon} [{level}] {alert.message}\n"
+    if alert.suggestion:
+        text += f"  建议：{alert.suggestion}\n"
+    return text + "\n"
+
+
+def parse_float_field(raw: str, field_name: str, *, allow_empty: bool = False):
+    """解析表单浮点输入，失败时抛出指明中文栏位的 ValueError。"""
+    text = str(raw or "").strip()
+    if not text:
+        if allow_empty:
+            return None
+        raise ValueError(f"「{field_name}」不能为空")
+    try:
+        value = float(text)
+    except ValueError:
+        raise ValueError(f"「{field_name}」必须是有效数字（当前输入：{text}）")
+    if not math.isfinite(value):
+        raise ValueError(f"「{field_name}」必须是有限数值")
+    return value
+
+
+def parse_int_field(raw: str, field_name: str) -> int:
+    """解析表单整数输入，失败时抛出指明中文栏位的 ValueError。"""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError(f"「{field_name}」不能为空")
+    try:
+        value = float(text)
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError("not integer")
+        return int(value)
+    except ValueError:
+        raise ValueError(f"「{field_name}」必须是整数（当前输入：{text}）")
+
+
+def default_changeover_minutes(station: Optional[Station]) -> str:
+    """停机切换弹窗默认时长：优先取所选工序切换时间（>0），否则回退 45 分钟。"""
+    if station is not None:
+        raw = getattr(station, "changeover_time", 0) or 0
+        try:
+            minutes = float(raw)
+            if math.isfinite(minutes) and minutes > 0:
+                return str(int(round(minutes)))
+        except (TypeError, ValueError):
+            pass
+    return "45"
 
 
 def history_actual_cost_text(kpis) -> str:
@@ -554,8 +637,11 @@ class ConfigPanel(ttk.Frame):
         # 表头默认居中；名称列被拉宽后标题会漂到列中间，这里改成和单元格一样靠左。
         apply_station_columns(self.tree)
         
-        # 绑定选择事件
+        # 绑定选择与快捷编辑事件
         self.tree.bind('<<TreeviewSelect>>', self._on_select)
+        self.tree.bind('<Double-1>', self._on_tree_activate)
+        self.tree.bind('<Return>', self._on_tree_activate)
+        self._editable = True
         
         scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.tree.yview)
         scrollbar_x = ttk.Scrollbar(list_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -579,6 +665,9 @@ class ConfigPanel(ttk.Frame):
             self.production_line = production_line
             self.set_production_type(production_line.production_type)
         
+        # 记住更新前选中的工序 ID，刷新后尽量保留选中态
+        previous_id = self.selected_station.id if self.selected_station else None
+
         # 清空现有数据
         for item in self.tree.get_children():
             self.tree.delete(item)
@@ -587,9 +676,10 @@ class ConfigPanel(ttk.Frame):
         self.selected_station = None
         
         # 添加新数据
+        restored_item = None
         for station in stations:
             capacity = station.get_capacity()
-            self.tree.insert(
+            item = self.tree.insert(
                 '',
                 tk.END,
                 values=(
@@ -600,6 +690,13 @@ class ConfigPanel(ttk.Frame):
                 ),
                 tags=(station.id,)  # 使用ID作为tag，便于查找
             )
+            if previous_id is not None and station.id == previous_id:
+                restored_item = item
+                self.selected_station = station
+        if restored_item is not None:
+            self.tree.selection_set(restored_item)
+            self.tree.focus(restored_item)
+            self.tree.see(restored_item)
     
     def get_selected_station(self) -> Optional[Station]:
         """
@@ -635,8 +732,16 @@ class ConfigPanel(ttk.Frame):
         if self.on_delete:
             self.on_delete()
 
+    def _on_tree_activate(self, _event=None) -> None:
+        """双击或回车编辑当前选中工序（运行锁定时忽略）。"""
+        if not getattr(self, "_editable", True):
+            return
+        if self.selected_station is not None:
+            self._btn_edit()
+
     def set_editable(self, enabled: bool) -> None:
         """切换工序编辑能力（仿真运行中禁用）"""
+        self._editable = bool(enabled)
         state = tk.NORMAL if enabled else tk.DISABLED
         for btn in (self.btn_add, self.btn_edit, self.btn_delete):
             btn.config(state=state)
@@ -749,12 +854,12 @@ class KPIDashboard(ttk.LabelFrame):
         
         # 使用Grid布局，6列显示6个KPI（卡片化）
         kpis = [
-            ('bottleneck_capacity', '预计瓶颈产能', '颗/h'),
-            ('daily_output', '预计日产量', '颗'),
+            ('bottleneck_capacity', '预计瓶颈产能', '件/h'),
+            ('daily_output', '预计日产量', '件'),
             ('total_cost', '预计日人工成本', '元'),
-            ('unit_cost', '预计单位人工成本', '元/颗'),
+            ('unit_cost', '预计单位人工成本', '元/件'),
             ('balance_rate', '预计平衡率', '%'),
-            ('upph', '预计 UPPH', '颗/人·h')
+            ('upph', '预计 UPPH', '件/人·h')
         ]
 
         kpi_frame = ttk.Frame(self)
@@ -837,15 +942,30 @@ class KPIDashboard(ttk.LabelFrame):
         for index, cell in enumerate(self.kpi_cells.values()):
             cell.grid(row=index // columns, column=index % columns, sticky="nsew", padx=3, pady=3)
 
+    def _style_actual_output(self, state: str) -> None:
+        """按空态/过期/有效实绩为本次仿真产出着色，帮助识别配置变化后的失效状态。"""
+        label = getattr(self, "actual_output_label", None)
+        if not isinstance(label, tk.Widget):
+            return
+        family = resolve_font_family()
+        if state == "stale":
+            label.config(foreground=COLORS['stale_text'], font=(family, -13, 'bold'))
+        elif state == "valid":
+            label.config(foreground=COLORS['text'], font=(family, -13, 'bold'))
+        else:
+            label.config(foreground=COLORS['text_secondary'], font=(family, -13))
+
     def clear_actual_output(self, reason="尚未仿真"):
         self.actual_output_label.config(text=f"本次仿真产出：--（{reason}）")
+        self._style_actual_output("stale" if "配置已变化" in str(reason) else "empty")
         self.reset_timestamp()
 
     def update_actual_output(self, output: float) -> None:
         """Show simulated output separately from formula-based estimates."""
-        unit = getattr(self, "current_unit", "颗")
+        unit = getattr(self, "current_unit", "件")
         value = f"{output:,.3f}".rstrip("0").rstrip(".") if output % 1 else f"{output:,.0f}"
         self.actual_output_label.config(text=f"本次仿真产出：{value} {unit}")
+        self._style_actual_output("valid")
     
     def update_timestamp(self, minutes: float) -> None:
         """
@@ -923,7 +1043,7 @@ class KPIDashboard(ttk.LabelFrame):
             return
         parts = []
         for key, label, fmt in [
-            ('batch_cycle_min', '本次批次周期', '{:.1f} min'),
+            ('batch_cycle_min', '本次批次周期', '{:.1f} 分钟'),
             ('batch_pass_rate', '本次批次合格率', '{:.1%}'),
             ('yield_rate', '预计收率', '{:.1%}'),
             ('machine_oee', '预计机台OEE', '{:.1%}'),
@@ -985,9 +1105,10 @@ class AlertPanel(ttk.LabelFrame):
         """初始化报警面板"""
         super().__init__(parent, text="分析提醒", padding=8)
         self._alerts: List[Alert] = []
+        self._visible_alerts: List[Alert] = []
         self._collapsed = False
 
-        # 头部：筛选 / 清空 / 折叠 / 复制
+        # 头部：筛选 + 条数计数
         header = ttk.Frame(self)
         header.pack(fill=tk.X)
         self.filter_var = tk.StringVar(value="全部")
@@ -1000,10 +1121,19 @@ class AlertPanel(ttk.LabelFrame):
         )
         self.filter_combo.pack(side=tk.LEFT, padx=2)
         self.filter_combo.bind('<<ComboboxSelected>>', lambda e: self._apply_filter())
+        self.count_label = ttk.Label(
+            header,
+            text="0 条",
+            foreground=COLORS['text_secondary'],
+            font=(resolve_font_family(), 9),
+        )
+        self.count_label.pack(side=tk.RIGHT, padx=4)
+
         actions = ttk.Frame(self)
-        actions.pack(fill=tk.X, pady=(8, 4))
+        actions.pack(fill=tk.X, pady=(6, 4))
         self.btn_clear = ttk.Button(actions, text="清空", command=self._clear)
         self.btn_clear.pack(side=tk.LEFT, padx=2)
+        ToolTip(self.btn_clear, "清空当前界面的提醒列表（不影响 KPI 历史）")
         self.btn_collapse = ttk.Button(
             actions, text="折叠", command=self._toggle_collapse
         )
@@ -1014,17 +1144,27 @@ class AlertPanel(ttk.LabelFrame):
             command=self._copy_alerts,
         )
         self.btn_copy_alerts.pack(side=tk.RIGHT)
+        ToolTip(self.btn_copy_alerts, "复制当前筛选下的提醒文本到剪贴板")
 
-        # 报警列表（使用Text组件显示）
+        # 报警列表容器（Text + 垂直滚动条），便于折叠/展开整体控制
+        self.body_frame = ttk.Frame(self)
+        self.body_frame.pack(fill=tk.BOTH, expand=True)
         self.text_widget = tk.Text(
-            self, height=10, width=28, wrap=tk.WORD, bg=COLORS['surface'],
-            fg=COLORS['text'], relief=tk.FLAT, borderwidth=0, highlightthickness=0,
-            padx=12, pady=14, font=(resolve_font_family(), -13), spacing3=8,
+            self.body_frame, height=10, width=28, wrap=tk.WORD, bg=COLORS['surface'],
+            fg=COLORS['text'], relief=tk.FLAT, borderwidth=0, highlightthickness=1,
+            highlightbackground=COLORS['border'], highlightcolor=COLORS['focus'],
+            padx=10, pady=10, font=(resolve_font_family(), -13), spacing3=6,
             selectbackground=COLORS['primary_soft'], insertbackground=COLORS['text'])
-        self.text_widget.pack(fill=tk.BOTH, expand=True)
+        self.scrollbar = ttk.Scrollbar(
+            self.body_frame, orient=tk.VERTICAL, command=self.text_widget.yview
+        )
+        self.text_widget.configure(yscrollcommand=self.scrollbar.set)
+        self.text_widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
-        # 配置文本样式
-        self.text_widget.config(state=tk.DISABLED)  # 只读
+        # 配置文本样式与初始空态引导
+        self.text_widget.tag_config('empty_hint', foreground=COLORS['text_secondary'])
+        self._render()
     
     def add_alert(self, alert: Alert) -> None:
         """
@@ -1036,26 +1176,39 @@ class AlertPanel(ttk.LabelFrame):
         self._alerts.append(alert)
         self._render()
 
+    def _filtered_alerts(self) -> List[Alert]:
+        severity_map = {"全部": "all", "严重": "critical", "警告": "warning", "信息": "info"}
+        target = severity_map.get(self.filter_var.get(), "all")
+        if target == "all":
+            return list(self._alerts)
+        return [alert for alert in self._alerts if alert.severity == target]
+
     def _render(self) -> None:
-        """按筛选条件渲染报警列表（V3.0）"""
-        # 启用编辑
+        """按筛选条件渲染报警列表（V3.5.2：中文级别 + 空态提示 + 条数计数）"""
         self.text_widget.config(state=tk.NORMAL)
         self.text_widget.delete("1.0", tk.END)
 
-        severity_map = {"全部": "all", "严重": "critical", "警告": "warning", "信息": "info"}
-        target = severity_map.get(self.filter_var.get(), "all")
+        visible = self._filtered_alerts()
+        self._visible_alerts = visible
+        total = len(self._alerts)
+        shown = len(visible)
+        if hasattr(self, "count_label"):
+            count_text = f"{total} 条" if shown == total else f"{shown}/{total} 条"
+            self.count_label.config(text=count_text)
 
-        for alert in self._alerts:
-            if target != "all" and alert.severity != target:
-                continue
+        if not visible:
+            hint = (
+                "暂无分析提醒。\n\n点击「计算本班结果」后，瓶颈、WIP 堆积、饥饿与堵塞提醒会显示在这里。"
+                if total == 0
+                else f"当前筛选「{self.filter_var.get()}」下暂无提醒（共 {total} 条，切回「全部」可查看）。"
+            )
+            self.text_widget.insert("1.0", hint, ("empty_hint",))
+            self.text_widget.config(state=tk.DISABLED)
+            return
+
+        for alert in visible:
             color = get_alert_color(alert.severity)
-            time_str = f"{alert.timestamp_minutes:.1f}分钟"
-            icon = ALERT_ICONS.get(alert.severity, '•')
-            text = f"[{time_str}] {icon} [{alert.severity.upper()}] {alert.message}\n"
-            if alert.suggestion:
-                text += f"  建议：{alert.suggestion}\n"
-            text += "\n"
-
+            text = format_alert_entry(alert)
             start_pos = self.text_widget.index(tk.END)
             self.text_widget.insert(tk.END, text)
             end_pos = self.text_widget.index(tk.END)
@@ -1063,12 +1216,12 @@ class AlertPanel(ttk.LabelFrame):
             self.text_widget.tag_config(alert.severity, foreground=color)
 
         self.text_widget.see(tk.END)
-        # 禁用编辑
         self.text_widget.config(state=tk.DISABLED)
 
     def clear(self) -> None:
         """清空报警信息"""
         self._alerts = []
+        self._visible_alerts = []
         self._render()
 
     def _apply_filter(self) -> None:
@@ -1089,23 +1242,34 @@ class AlertPanel(ttk.LabelFrame):
         """折叠/展开报警列表"""
         self._collapsed = not self._collapsed
         if self._collapsed:
-            self.text_widget.pack_forget()
+            self.body_frame.pack_forget()
             self.btn_collapse.config(text="展开")
         else:
-            self.text_widget.pack(fill=tk.BOTH, expand=True)
+            self.body_frame.pack(fill=tk.BOTH, expand=True)
             self.btn_collapse.config(text="折叠")
 
     def _copy_alerts(self) -> None:
-        """一键复制全部报警文本到剪贴板"""
-        content = self.text_widget.get("1.0", tk.END).strip()
+        """一键复制当前筛选下的全部真实报警文本到剪贴板（不复制空态提示）"""
+        visible = getattr(self, "_visible_alerts", None)
+        if visible is None:
+            visible = self._filtered_alerts()
+        content = "".join(format_alert_entry(alert) for alert in visible).strip()
         if not content:
-            messagebox.showinfo("提示", "当前没有报警信息")
+            messagebox.showinfo("提示", "当前没有可复制的提醒信息")
             return
         top = self.winfo_toplevel()
         top.clipboard_clear()
         top.clipboard_append(content)
-        self.btn_copy_alerts.config(text="✅ 已复制")
-        self.after(1200, lambda: self.btn_copy_alerts.config(text="📋 复制"))
+        self.btn_copy_alerts.config(text="已复制")
+
+        def _restore_copy_label() -> None:
+            try:
+                if self.btn_copy_alerts.winfo_exists():
+                    self.btn_copy_alerts.config(text="复制")
+            except tk.TclError:
+                pass
+
+        self.after(1200, _restore_copy_label)
 
     def recolor(self) -> None:
         """按当前主题刷新报警级别颜色（V3.0）"""
@@ -1162,11 +1326,14 @@ class StationDialog:
         self.dialog.bind('<Escape>', lambda e: self._btn_cancel())
         self.dialog.bind('<Return>', lambda e: self._btn_ok())
         
-        # 居中显示
-        self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() // 2) - (self.dialog.winfo_width() // 2)
-        y = (self.dialog.winfo_screenheight() // 2) - (self.dialog.winfo_height() // 2)
-        self.dialog.geometry(f"+{x}+{y}")
+        # 居中显示并夹紧屏幕边界
+        _place_dialog(
+            self.dialog,
+            660,
+            min(920, max(720, screen_h - 140)),
+            min_w=560,
+            min_h=480,
+        )
         
         # 等待对话框关闭
         self.dialog.wait_window()
@@ -1314,11 +1481,11 @@ class StationDialog:
     def _btn_ok(self) -> None:
         """确定按钮点击"""
         try:
-            # 获取输入值
+            # 获取输入值（使用中文解析辅助，报错精确到字段名）
             name = self.name_var.get().strip()
-            process_time = float(self.time_var.get())
-            worker_count = int(self.workers_var.get())
-            oee = float(self.oee_var.get())
+            process_time = parse_float_field(self.time_var.get(), "单件加工时间")
+            worker_count = parse_int_field(self.workers_var.get(), "人员数量")
+            oee = parse_float_field(self.oee_var.get(), "设备综合效率 OEE")
             mode = CollaborationType(self.mode_var.get())
             job_role = JobRole(
                 self._role_label_to_value.get(
@@ -1327,25 +1494,36 @@ class StationDialog:
             )
 
             # V1.3 可选字段
-            machine_takt_text = self.machine_takt_var.get().strip()
-            machine_takt = float(machine_takt_text) if machine_takt_text else None
-            machine_count = int(self.machine_count_var.get())
+            machine_takt = parse_float_field(
+                self.machine_takt_var.get(), "机台节拍", allow_empty=True
+            )
+            machine_count = parse_int_field(self.machine_count_var.get(), "机台数量")
             if machine_count < 1:
                 raise ValueError("机台数量必须为正整数")
-            changeover = float(self.changeover_var.get())
-            if not math.isfinite(changeover) or changeover < 0:
+            changeover = parse_float_field(self.changeover_var.get(), "每班计划换型")
+            if changeover < 0:
                 raise ValueError("换型时间须为有限非负数")
-            min_takt = float(self.min_takt_var.get()) if self.min_takt_var.get().strip() else None
+            min_takt = parse_float_field(
+                self.min_takt_var.get(), "最低机台节拍", allow_empty=True
+            )
             if min_takt is not None and (
-                    not math.isfinite(min_takt) or min_takt <= 0
+                    min_takt <= 0
                     or machine_takt is None or min_takt > machine_takt):
                 raise ValueError("最低机台节拍须大于0且不高于当前机台节拍")
-            clean_time = float(self.clean_time_var.get() or 0)
-            sampling = float(self.sampling_var.get() or 0)
-            defect = float(self.defect_var.get() or 0)
-            rework = float(self.rework_var.get() or 0)
-            efficiency = float(self.efficiency_var.get())
-            buffer_capacity = int(self.buffer_capacity_var.get().strip())
+            clean_time = parse_float_field(
+                self.clean_time_var.get() or "0", "清洗时间"
+            )
+            sampling = parse_float_field(
+                self.sampling_var.get() or "0", "抽检比例"
+            )
+            defect = parse_float_field(
+                self.defect_var.get() or "0", "缺陷率"
+            )
+            rework = parse_float_field(
+                self.rework_var.get() or "0", "原工序返工时间"
+            )
+            efficiency = parse_float_field(self.efficiency_var.get(), "人员效率")
+            buffer_capacity = parse_int_field(self.buffer_capacity_var.get(), "缓冲区容量")
 
             if machine_takt is not None and machine_takt <= 0:
                 messagebox.showerror("错误", "机台节拍必须大于0")
@@ -1450,10 +1628,9 @@ class ShiftConfigDialog:
         """
         self.result: Optional[Dict[str, Any]] = None  # 对话框结果
         
-        # 创建对话框窗口（更小巧）
+        # 创建对话框窗口（完整容纳底部日成本说明）
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("班次配置")
-        self.dialog.geometry("360x230")
         self.dialog.transient(parent)
         self.dialog.grab_set()
         
@@ -1463,11 +1640,8 @@ class ShiftConfigDialog:
         self.dialog.bind('<Escape>', lambda e: self._btn_cancel())
         self.dialog.bind('<Return>', lambda e: self._btn_ok())
         
-        # 居中显示
-        self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() // 2) - (self.dialog.winfo_width() // 2)
-        y = (self.dialog.winfo_screenheight() // 2) - (self.dialog.winfo_height() // 2)
-        self.dialog.geometry(f"+{x}+{y}")
+        # 居中显示并限制在屏幕内
+        _place_dialog(self.dialog, 390, 270, min_w=360, min_h=250)
         
         # 等待对话框关闭
         self.dialog.wait_window()
@@ -1523,38 +1697,31 @@ class ShiftConfigDialog:
     def _btn_ok(self) -> None:
         """确定按钮点击"""
         try:
-            # 获取输入值
-            shift_hours = int(self.shift_hours_var.get())
-            break_minutes = int(self.break_minutes_var.get())
-            worker_hourly_wage = float(self.wage_var.get())
-            
-            # 校验参数
-            if shift_hours <= 0 or shift_hours > 24:
-                messagebox.showerror("错误", "班次时长必须在1-24小时之间")
-                return
-            
-            if break_minutes < 0 or break_minutes >= shift_hours * 60:
-                messagebox.showerror("错误", "休息时间不能超过班次时长")
-                return
-            
-            if worker_hourly_wage <= 0:
-                messagebox.showerror("错误", "工人时薪必须大于0")
-                return
-            
+            # 复用 parse_shift_params：支持小数（如 8.0/7.5）且报错直指中文栏位
+            shift_hours, break_minutes, worker_hourly_wage = parse_shift_params(
+                self.shift_hours_var.get(),
+                self.break_minutes_var.get(),
+                self.wage_var.get(),
+            )
+            if shift_hours.is_integer():
+                shift_hours = int(shift_hours)
+            if break_minutes.is_integer():
+                break_minutes = int(break_minutes)
+
             # 保存结果
             self.result = {
                 'shift_hours': shift_hours,
                 'break_minutes': break_minutes,
                 'worker_hourly_wage': worker_hourly_wage
             }
-            
+
             # 关闭对话框
             self.dialog.destroy()
-            
+
         except ValueError as e:
-            messagebox.showerror("错误", f"输入格式错误：{e}")
+            messagebox.showerror("参数错误", str(e), parent=self.dialog)
         except Exception as e:
-            messagebox.showerror("错误", f"配置失败：{e}")
+            messagebox.showerror("错误", f"配置失败：{e}", parent=self.dialog)
 
     def _btn_cancel(self) -> None:
         """取消按钮点击：不保存，直接关闭对话框"""
@@ -1603,8 +1770,8 @@ class SaveScenarioDialog:
         # 创建界面（先创建界面，再计算位置）
         self._create_widgets()
         
-        # 绑定回车键
-        self.dialog.bind('<Return>', lambda e: self._on_confirm())
+        # 绑定回车键（焦点在多行描述框内时保留换行，不误触发提交）
+        self.dialog.bind('<Return>', self._on_return_key)
         # V3.0 键盘可达：Esc 取消
         self.dialog.bind('<Escape>', lambda e: self._on_cancel())
         
@@ -1652,9 +1819,10 @@ class SaveScenarioDialog:
         self.name_entry.focus()
         
         # 方案描述输入
-        ttk.Label(main_frame, text="方案描述:").grid(row=1, column=0, sticky=tk.W, pady=5)
-        self.description_text = tk.Text(main_frame, width=30, height=4)
-        self.description_text.grid(row=1, column=1, pady=5, padx=10)
+        ttk.Label(main_frame, text="方案描述:").grid(row=1, column=0, sticky=tk.NW, pady=5)
+        self.description_text = tk.Text(main_frame, width=30, height=4, wrap=tk.WORD)
+        style_text_widget(self.description_text, padx=6, pady=4)
+        self.description_text.grid(row=1, column=1, pady=5, padx=10, sticky=tk.EW)
 
         # 自定义保存路径（可选）
         ttk.Label(main_frame, text="保存位置(可选):").grid(row=2, column=0, sticky=tk.W, pady=5)
@@ -1682,6 +1850,13 @@ class SaveScenarioDialog:
             button_frame, text="确定", command=self._on_confirm, style="Primary.TButton"
         ).pack(side=tk.LEFT, padx=5)
         ttk.Button(button_frame, text="取消", command=self._on_cancel).pack(side=tk.LEFT, padx=5)
+
+    def _on_return_key(self, event=None):
+        """在多行方案描述框内按回车保持换行，避免误提交。"""
+        if event is not None and event.widget is self.description_text:
+            return None
+        self._on_confirm()
+        return 'break'
 
     def _browse_path(self) -> None:
         """选择自定义保存路径（JSON）"""
@@ -1833,20 +2008,21 @@ class ScenarioCompareDialog:
         
         self.tree = ttk.Treeview(table_frame, columns=columns, show='headings', height=15)
         
-        # 设置列宽
-        self.tree.column('指标', width=120, anchor=tk.W)
+        # 设置列宽与表头（表头对齐与单元格一致，收起隐藏树列）
+        self.tree.column('#0', width=0, minwidth=0, stretch=False)
+        self.tree.column('指标', width=140, anchor=tk.W)
         for name in self.scenario_names:
-            self.tree.column(name, width=100, anchor=tk.CENTER)
+            self.tree.column(name, width=110, anchor=tk.CENTER)
         for i in range(1, len(self.scenario_names)):
-            self.tree.column(f'差异{i}', width=120, anchor=tk.W)
+            self.tree.column(f'差异{i}', width=130, anchor=tk.W)
         
         # 设置列标题
-        self.tree.heading('指标', text='指标')
+        self.tree.heading('指标', text='指标', anchor=tk.W)
         for name in self.scenario_names:
-            self.tree.heading(name, text=name)
+            self.tree.heading(name, text=name, anchor=tk.CENTER)
         # 差异列标题
         for i, name in enumerate(self.scenario_names[1:], 1):
-            self.tree.heading(f'差异{i}', text=f'{name} vs {self.scenario_names[0]}')
+            self.tree.heading(f'差异{i}', text=f'{name} vs {self.scenario_names[0]}', anchor=tk.W)
         
         # 添加滚动条
         scrollbar_y = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
@@ -2226,11 +2402,10 @@ class GlossaryDialog:
     def __init__(self, parent):
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("术语说明")
-        self.dialog.geometry("600x520")
         self.dialog.transient(parent)
         self.dialog.grab_set()
 
-        main_frame = ttk.Frame(self.dialog, padding=10)
+        main_frame = ttk.Frame(self.dialog, padding=12)
         main_frame.pack(fill=tk.BOTH, expand=True)
 
         ttk.Label(
@@ -2243,9 +2418,9 @@ class GlossaryDialog:
         search_frame.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(search_frame, text="搜索:").pack(side=tk.LEFT, padx=(0, 4))
         self.search_var = tk.StringVar()
-        search_entry = ttk.Entry(search_frame, textvariable=self.search_var, width=30)
-        search_entry.pack(side=tk.LEFT)
-        search_entry.bind("<Return>", lambda e: search_entry.focus_set())
+        self.search_entry = ttk.Entry(search_frame, textvariable=self.search_var, width=30)
+        self.search_entry.pack(side=tk.LEFT)
+        self.search_entry.bind("<Return>", lambda e: self.search_entry.focus_set())
         self.search_var.trace_add("write", lambda *a: self._render())
         self.count_var = tk.StringVar(value=f"共 {len(GLOSSARY)} 条")
         ttk.Label(
@@ -2255,19 +2430,44 @@ class GlossaryDialog:
         ).pack(side=tk.RIGHT)
         ttk.Label(
             main_frame,
-            text="支持模糊搜索：输入关键词即可实时筛选（如 “罐容” 或 “WIP”）",
+            text="支持模糊搜索：输入关键词即可实时筛选（如 “罐容” 或 “WIP”）；点击条目下方显示完整说明",
             foreground=COLORS["text_secondary"],
         ).pack(anchor=tk.W, pady=(0, 6))
+
+        # 底部关闭栏与完整释义预览先固定在底部，避免矮屏挤压关闭按钮或截断长说明。
+        button_frame = ttk.Frame(main_frame)
+        button_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        ttk.Button(button_frame, text="关闭", command=self.dialog.destroy).pack(side=tk.RIGHT)
+
+        detail_frame = ttk.Frame(main_frame)
+        detail_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        ttk.Label(
+            detail_frame,
+            text="选中术语完整说明：",
+            foreground=COLORS["text_secondary"],
+            font=(resolve_font_family(), 9),
+        ).pack(anchor=tk.W, pady=(0, 2))
+        self.detail_text = tk.Text(
+            detail_frame,
+            height=3,
+            wrap=tk.WORD,
+            font=(resolve_font_family(), 10),
+        )
+        style_text_widget(self.detail_text, padx=8, pady=6)
+        self.detail_text.config(state=tk.DISABLED)
+        self.detail_text.pack(fill=tk.X)
 
         table_frame = ttk.Frame(main_frame)
         table_frame.pack(fill=tk.BOTH, expand=True)
 
         columns = ('term', 'meaning')
-        self.tree = ttk.Treeview(table_frame, columns=columns, show='headings', height=18)
-        self.tree.heading('term', text='术语')
-        self.tree.heading('meaning', text='意义梗概')
-        self.tree.column('term', width=120, anchor=tk.W)
-        self.tree.column('meaning', width=440, anchor=tk.W)
+        self.tree = ttk.Treeview(table_frame, columns=columns, show='headings', height=10)
+        self.tree.column('#0', width=0, minwidth=0, stretch=False)
+        self.tree.heading('term', text='术语', anchor=tk.W)
+        self.tree.heading('meaning', text='意义梗概', anchor=tk.W)
+        self.tree.column('term', width=120, minwidth=90, stretch=False, anchor=tk.W)
+        self.tree.column('meaning', width=460, minwidth=240, stretch=True, anchor=tk.W)
+        self.tree.bind('<<TreeviewSelect>>', self._on_select_term)
 
         scrollbar = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
@@ -2276,25 +2476,43 @@ class GlossaryDialog:
 
         self._render()
 
-        button_frame = ttk.Frame(main_frame)
-        button_frame.pack(fill=tk.X, pady=(10, 0))
-        ttk.Button(button_frame, text="关闭", command=self.dialog.destroy).pack(side=tk.RIGHT)
+        self.dialog.bind('<Escape>', lambda e: self.dialog.destroy())
+        _place_dialog(self.dialog, 660, 600, min_w=540, min_h=440)
+        self.dialog.after_idle(self.search_entry.focus_set)
 
-        self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() - self.dialog.winfo_width()) // 2
-        y = (self.dialog.winfo_screenheight() - self.dialog.winfo_height()) // 2
-        self.dialog.geometry(f"+{x}+{y}")
+    def _set_detail(self, text: str) -> None:
+        self.detail_text.config(state=tk.NORMAL)
+        self.detail_text.delete("1.0", tk.END)
+        self.detail_text.insert("1.0", text)
+        self.detail_text.config(state=tk.DISABLED)
+
+    def _on_select_term(self, _event=None) -> None:
+        selection = self.tree.selection()
+        if not selection:
+            self._set_detail("点击上方术语行可查看完整释义。")
+            return
+        values = self.tree.item(selection[0], "values")
+        if len(values) >= 2:
+            self._set_detail(f"【{values[0]}】{values[1]}")
 
     def _render(self) -> None:
         """按关键词模糊筛选术语（V3.3.3）"""
         self.tree.delete(*self.tree.get_children())
         query = self.search_var.get().strip()
         count = 0
+        first_item = None
         for term, meaning in GLOSSARY:
             if fuzzy_contains(f"{term} {meaning}", query):
-                self.tree.insert("", tk.END, values=(term, meaning))
+                item = self.tree.insert("", tk.END, values=(term, meaning))
+                if first_item is None:
+                    first_item = item
                 count += 1
         self.count_var.set(f"共 {count} / {len(GLOSSARY)} 条")
+        if first_item is not None:
+            self.tree.selection_set(first_item)
+            self._on_select_term()
+        else:
+            self._set_detail("未找到匹配术语，请换个关键词重试。")
 
 
 class AboutDialog:
@@ -2330,7 +2548,8 @@ class AboutDialog:
             foreground=COLORS['text_secondary'],
         ).pack(anchor=tk.W, pady=(0, 10))
 
-        text = tk.Text(main, height=10, wrap=tk.WORD, font=(family, 10))
+        text = tk.Text(main, height=10, width=56, wrap=tk.WORD, font=(family, 10))
+        style_text_widget(text, padx=10, pady=8)
         text.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
         text.insert('1.0', (
             PRODUCT_SCOPE_TEXT + "\n\n"
@@ -2368,10 +2587,7 @@ class AboutDialog:
         ttk.Button(button_frame, text="关闭", command=self.dialog.destroy).pack(side=tk.RIGHT, padx=2)
 
         self.dialog.bind('<Escape>', lambda e: self.dialog.destroy())
-        self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() - self.dialog.winfo_width()) // 2
-        y = (self.dialog.winfo_screenheight() - self.dialog.winfo_height()) // 2
-        self.dialog.geometry(f"+{x}+{y}")
+        _place_dialog(self.dialog, 600, 660, min_w=520, min_h=500)
 
     def _open_bug(self) -> None:
         webbrowser.open(BUG_REPORT_URL)
@@ -2401,17 +2617,19 @@ class HrPlanningDialog:
 
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("人力规划（HRBP/HR）")
-        self.dialog.geometry(f"760x{min(760, parent.winfo_screenheight() - 120)}")
         self.dialog.transient(parent)
         self.dialog.grab_set()
 
         self._create_widgets()
         self.dialog.bind('<Escape>', lambda e: self._cancel())
 
-        self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() // 2) - (self.dialog.winfo_width() // 2)
-        y = (self.dialog.winfo_screenheight() // 2) - (self.dialog.winfo_height() // 2)
-        self.dialog.geometry(f"+{x}+{y}")
+        _place_dialog(
+            self.dialog,
+            760,
+            min(760, parent.winfo_screenheight() - 120),
+            min_w=640,
+            min_h=480,
+        )
         self.dialog.wait_window()
 
     def _create_widgets(self) -> None:
@@ -2453,7 +2671,7 @@ class HrPlanningDialog:
         self.ramp_var = tk.StringVar(value="90")
 
         _row(0, 0, "目标日产量:", self.target_var,
-             hint="产线每天需要达到的产出数量（单位随生产类型：颗/千克/袋）")
+             hint="产线每天需要达到的产出数量（单位随产线配置，如件/台/千克）")
         _row(0, 2, "班次数:", self.shifts_var, padx=(16, 0),
              hint="每天开几个班次，如 1/2/3 班")
         _row(1, 0, "班次时长(小时):", self.shift_hours_var,
@@ -2482,7 +2700,8 @@ class HrPlanningDialog:
             row=5, column=0, columnspan=4, sticky=tk.W, pady=(12, 2)
         )
         self.current_text = tk.Text(main, height=3, width=60)
-        self.current_text.grid(row=6, column=0, columnspan=4, sticky=tk.W)
+        style_text_widget(self.current_text, padx=6, pady=4)
+        self.current_text.grid(row=6, column=0, columnspan=4, sticky=tk.EW)
         hiring_label = (
             "招聘计划（每行 周,人数，如 1,2；也可写 周,工种,人数）:"
             if self._single_role
@@ -2492,11 +2711,14 @@ class HrPlanningDialog:
             main, text=hiring_label
         ).grid(row=7, column=0, columnspan=4, sticky=tk.W, pady=(8, 2))
         self.hiring_text = tk.Text(main, height=3, width=60)
-        self.hiring_text.grid(row=8, column=0, columnspan=4, sticky=tk.W)
+        style_text_widget(self.hiring_text, padx=6, pady=4)
+        self.hiring_text.grid(row=8, column=0, columnspan=4, sticky=tk.EW)
 
         btn_frame = ttk.Frame(main)
         btn_frame.grid(row=9, column=0, columnspan=4, pady=10, sticky=tk.W)
-        ttk.Button(btn_frame, text="计算", command=self._compute).pack(side=tk.LEFT, padx=4)
+        ttk.Button(
+            btn_frame, text="计算", command=self._compute, style="Primary.TButton"
+        ).pack(side=tk.LEFT, padx=4)
         ttk.Button(btn_frame, text="按当前产线填充", command=self._fill_current).pack(
             side=tk.LEFT, padx=4
         )
@@ -2508,7 +2730,8 @@ class HrPlanningDialog:
         )
         ttk.Button(btn_frame, text="关闭", command=self._cancel).pack(side=tk.LEFT, padx=4)
 
-        self.result_text = tk.Text(main, height=16, width=70, state=tk.DISABLED)
+        self.result_text = tk.Text(main, height=14, width=70, state=tk.DISABLED)
+        style_text_widget(self.result_text, padx=8, pady=6)
         self.result_text.grid(row=10, column=0, columnspan=4, sticky=tk.NSEW, pady=(4, 0))
         main.rowconfigure(10, weight=1)
         HelpSection(
@@ -2894,15 +3117,11 @@ class HistoryDialog:
 
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("KPI 历史趋势")
-        self.dialog.geometry("760x620")
         self.dialog.transient(parent)
         self.dialog.grab_set()
         self._create_widgets()
         self.dialog.bind('<Escape>', lambda e: self._close())
-        self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() // 2) - (self.dialog.winfo_width() // 2)
-        y = (self.dialog.winfo_screenheight() // 2) - (self.dialog.winfo_height() // 2)
-        self.dialog.geometry(f"+{x}+{y}")
+        _place_dialog(self.dialog, 780, 660, min_w=640, min_h=500)
         self.dialog.wait_window()
 
     def _create_widgets(self) -> None:
@@ -2911,9 +3130,9 @@ class HistoryDialog:
 
         btn_frame = ttk.Frame(main)
         btn_frame.pack(fill=tk.X, pady=(0, 6))
-        ttk.Button(btn_frame, text="记录当前产线", command=self._record).pack(
-            side=tk.LEFT, padx=4
-        )
+        ttk.Button(
+            btn_frame, text="记录当前产线", command=self._record, style="Primary.TButton"
+        ).pack(side=tk.LEFT, padx=4)
         ttk.Button(btn_frame, text="刷新", command=self._refresh).pack(
             side=tk.LEFT, padx=4
         )
@@ -2922,6 +3141,9 @@ class HistoryDialog:
         )
         ttk.Button(btn_frame, text="清空历史", command=self._clear_history).pack(
             side=tk.LEFT, padx=4
+        )
+        ttk.Button(btn_frame, text="关闭", command=self._close).pack(
+            side=tk.RIGHT, padx=4
         )
 
         selector_frame = ttk.Frame(main)
@@ -2952,31 +3174,44 @@ class HistoryDialog:
         self.compare_combo.pack(side=tk.LEFT)
         self.compare_combo.bind("<<ComboboxSelected>>", lambda e: self._draw_chart())
 
-        columns = ("time", "line", "daily", "unit_cost", "balance", "upph")
-        self.tree = ttk.Treeview(main, columns=columns, show="headings", height=12)
-        self.tree.heading("time", text="时间")
-        self.tree.heading("line", text="产线")
-        self.tree.heading("daily", text="预计日产量")
-        self.tree.heading("unit_cost", text="本次单位人工成本")
-        self.tree.heading("balance", text="预计平衡率")
-        self.tree.heading("upph", text="预计 UPPH")
-        self.tree.column("time", width=140)
-        self.tree.column("line", width=140)
-        self.tree.column("daily", width=90, anchor=tk.E)
-        self.tree.column("unit_cost", width=120, anchor=tk.E)
-        self.tree.column("balance", width=80, anchor=tk.E)
-        self.tree.column("upph", width=90, anchor=tk.E)
-        self.tree.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
-
-        self.canvas = tk.Canvas(main, height=200, bg=COLORS['surface'], highlightthickness=1)
-        self.canvas.pack(fill=tk.BOTH, expand=True)
-        self._refresh()
-        self._draw_chart()
+        # 先固定底部说明，确保表和图在剩余高度内自适应且不溢出。
         HelpSection(
-            self.dialog,
+            main,
             "使用说明",
             describe_history_storage(),
-        ).pack(fill=tk.X, pady=(6, 0))
+        ).pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+
+        table_frame = ttk.Frame(main)
+        table_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+        columns = ("time", "line", "daily", "unit_cost", "balance", "upph")
+        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=8)
+        self.tree.column("#0", width=0, minwidth=0, stretch=False)
+        for col, heading, width, anchor in (
+            ("time", "时间", 140, tk.W),
+            ("line", "产线", 140, tk.W),
+            ("daily", "预计日产量", 90, tk.E),
+            ("unit_cost", "本次单位人工成本", 125, tk.E),
+            ("balance", "预计平衡率", 85, tk.E),
+            ("upph", "预计 UPPH", 90, tk.E),
+        ):
+            self.tree.heading(col, text=heading, anchor=anchor)
+            self.tree.column(col, width=width, anchor=anchor)
+        tree_scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=tree_scroll.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.canvas = tk.Canvas(
+            main,
+            height=190,
+            bg=COLORS['surface'],
+            highlightthickness=1,
+            highlightbackground=COLORS['border'],
+        )
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+        self.canvas.bind("<Configure>", lambda e: self._draw_chart())
+        self._refresh()
+        self._draw_chart()
 
     def _refresh(self) -> None:
         self.history = load_history()
@@ -3009,8 +3244,10 @@ class HistoryDialog:
             if self.line is not None else None
         )
         if not series:
+            cw = self.canvas.winfo_width() if self.canvas.winfo_width() > 1 else 740
+            ch = self.canvas.winfo_height() if self.canvas.winfo_height() > 1 else 190
             self.canvas.create_text(
-                260, 100, text="暂无记录，点击「记录当前产线」",
+                cw // 2, ch // 2, text="暂无记录，点击「记录当前产线」",
                 fill=COLORS['chart_muted'],
             )
             return
@@ -3190,16 +3427,12 @@ class SweepDialog:
         self.rows = []
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("批量试算")
-        self.dialog.geometry("640x520")
         self.dialog.transient(parent)
         self.dialog.grab_set()
         self._create_widgets()
         self.dialog.bind('<Escape>', lambda e: self._close())
         self.dialog.protocol("WM_DELETE_WINDOW", self._close)
-        self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() // 2) - (self.dialog.winfo_width() // 2)
-        y = (self.dialog.winfo_screenheight() // 2) - (self.dialog.winfo_height() // 2)
-        self.dialog.geometry(f"+{x}+{y}")
+        _place_dialog(self.dialog, 700, 680, min_w=600, min_h=500)
         self.dialog.wait_window()
 
     def _create_widgets(self) -> None:
@@ -3266,23 +3499,33 @@ class SweepDialog:
 
         controls = ttk.Frame(main)
         controls.grid(row=5, column=0, columnspan=2, sticky=tk.EW, pady=8)
-        ttk.Button(controls, text="开始试算", command=self._run).pack(side=tk.LEFT)
+        ttk.Button(
+            controls, text="开始试算", command=self._run, style="Primary.TButton"
+        ).pack(side=tk.LEFT)
         self.busy_bar = ttk.Progressbar(controls, mode="indeterminate", length=120)
         self.cancel_button = ttk.Button(controls, text="取消任务 / 关闭", command=self._close)
         self.cancel_button.allow_while_busy = True
         self.cancel_button.pack(side=tk.RIGHT, padx=4)
 
+        table_frame = ttk.Frame(main)
+        table_frame.grid(row=6, column=0, columnspan=2, sticky=tk.NSEW, pady=(4, 0))
         columns = ("label", "output", "daily", "unit_cost", "upph")
-        self.tree = ttk.Treeview(main, columns=columns, show="headings", height=10)
-        self.tree.heading("label", text="参数")
-        self.tree.heading("output", text="本次总产出")
-        self.tree.heading("daily", text="预计日产量")
-        self.tree.heading("unit_cost", text="本次单位人工成本")
-        self.tree.heading("upph", text="预计 UPPH")
-        for col, width in (("label", 140), ("output", 100), ("daily", 100),
-                           ("unit_cost", 100), ("upph", 100)):
-            self.tree.column(col, width=width, anchor=tk.E if col != "label" else tk.W)
-        self.tree.grid(row=6, column=0, columnspan=2, sticky=tk.NSEW, pady=(4, 0))
+        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=5)
+        self.tree.column("#0", width=0, minwidth=0, stretch=False)
+        for col, heading, width in (
+            ("label", "参数", 140),
+            ("output", "本次总产出", 100),
+            ("daily", "预计日产量", 100),
+            ("unit_cost", "本次单位人工成本", 120),
+            ("upph", "预计 UPPH", 95),
+        ):
+            anchor = tk.W if col == "label" else tk.E
+            self.tree.heading(col, text=heading, anchor=anchor)
+            self.tree.column(col, width=width, anchor=anchor)
+        sweep_scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sweep_scroll.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sweep_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
         ttk.Label(main, text="图表指标:").grid(
             row=7, column=0, sticky=tk.W, pady=8
@@ -3304,13 +3547,20 @@ class SweepDialog:
         )
         main.rowconfigure(6, weight=1)
         main.columnconfigure(1, weight=1)
-        self.canvas = tk.Canvas(main, height=180, bg=COLORS['surface'], highlightthickness=1)
-        self.canvas.grid(row=9, column=0, columnspan=2, sticky=tk.NSEW, pady=(4, 0))
+        self.canvas = tk.Canvas(
+            main,
+            height=145,
+            bg=COLORS['surface'],
+            highlightthickness=1,
+            highlightbackground=COLORS['border'],
+        )
+        self.canvas.grid(row=8, column=0, columnspan=2, sticky=tk.NSEW, pady=(4, 0))
+        self.canvas.bind("<Configure>", lambda e: self._draw_chart())
         HelpSection(
             main,
             "使用说明",
             SWEEP_HELP,
-        ).grid(row=8, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
+        ).grid(row=9, column=0, columnspan=2, sticky=tk.EW, pady=(8, 0))
 
     def _run(self) -> None:
         if getattr(self, "_job_running", False):
@@ -3401,11 +3651,18 @@ class SweepDialog:
         self._job.start()
 
     def _draw_chart(self) -> None:
-        """批量试算折线图（V3.3）"""
+        """批量试算折线图（V3.3；V3.5.2 适配实际画布宽度）"""
         self.canvas.delete("all")
+        width = self.canvas.winfo_width()
+        height = self.canvas.winfo_height()
+        if width <= 1:
+            width = 620
+        if height <= 1:
+            height = 170
         if len(self.rows) < 2:
             self.canvas.create_text(
-                300, 80, text="运行试算后显示对比曲线", fill=COLORS['chart_muted']
+                width // 2, height // 2, text="运行试算后显示对比曲线",
+                fill=COLORS['chart_muted'],
             )
             return
         metric = self._metric_label_to_key.get(
@@ -3415,11 +3672,13 @@ class SweepDialog:
         base_value = self.rows[0].get(metric, 0.0)
         values = [value for value in series + [base_value] if value is not None]
         if not values:
-            self.canvas.create_text(300, 80, text="零产出：单位人工成本无法计算")
+            self.canvas.create_text(
+                width // 2, height // 2, text="零产出：单位人工成本无法计算",
+                fill=COLORS['chart_muted'],
+            )
             return
         vmin, vmax = min(values), max(values)
         span = (vmax - vmin) or 1.0
-        width, height = 640, 180
         pad = 34
         points = []
         for i, value in enumerate(series):
@@ -3530,21 +3789,17 @@ class OptimizeDialog:
         self.can_apply = can_apply
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("智能优化（遗传算法）")
-        self.dialog.geometry("580x560")
         self.dialog.transient(parent)
         self.dialog.grab_set()
         self._create_widgets()
         self.dialog.bind('<Escape>', lambda e: self._close())
         self.dialog.protocol("WM_DELETE_WINDOW", self._close)
-        self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() // 2) - (self.dialog.winfo_width() // 2)
-        y = (self.dialog.winfo_screenheight() // 2) - (self.dialog.winfo_height() // 2)
-        self.dialog.geometry(f"+{x}+{y}")
+        _place_dialog(self.dialog, 620, 580, min_w=540, min_h=460)
         self.dialog.wait_window()
 
     def _create_widgets(self) -> None:
-        main = ttk.Frame(self.dialog, padding=16)
-        main.pack(fill=tk.BOTH, expand=True)
+        main = scrollable_form(self.dialog, padding=16)
+        main.columnconfigure(1, weight=1)
 
         ttk.Label(main, text="优化目标:").grid(row=0, column=0, sticky=tk.W, pady=5)
         self._objective_label_to_key = {
@@ -3583,19 +3838,29 @@ class OptimizeDialog:
         )
 
         ttk.Label(main, text="锁定工序（可多选，Cmd/Ctrl 点选）:").grid(
-            row=4, column=0, sticky=tk.W, pady=5
+            row=4, column=0, sticky=tk.NW, pady=5
         )
+        locked_wrap = ttk.Frame(main)
+        locked_wrap.grid(row=4, column=1, sticky=tk.EW, pady=5)
         self.locked_listbox = tk.Listbox(
-            main, height=4, selectmode=tk.EXTENDED, exportselection=False
+            locked_wrap, height=5, selectmode=tk.EXTENDED, exportselection=False
         )
+        style_text_widget(self.locked_listbox)
+        locked_scroll = ttk.Scrollbar(
+            locked_wrap, orient=tk.VERTICAL, command=self.locked_listbox.yview
+        )
+        self.locked_listbox.configure(yscrollcommand=locked_scroll.set)
         if self.line:
             for station in self.line.stations:
                 self.locked_listbox.insert(tk.END, f"{station.id} {station.name}")
-        self.locked_listbox.grid(row=4, column=1, sticky=tk.W, pady=5)
+        self.locked_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        locked_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
         controls = ttk.Frame(main)
         controls.grid(row=5, column=0, columnspan=2, sticky=tk.EW, pady=10)
-        ttk.Button(controls, text="开始优化", command=self._run).pack(side=tk.LEFT)
+        ttk.Button(
+            controls, text="开始优化", command=self._run, style="Primary.TButton"
+        ).pack(side=tk.LEFT)
         self.busy_bar = ttk.Progressbar(controls, mode="indeterminate", length=120)
         self.cancel_button = ttk.Button(controls, text="取消任务 / 关闭", command=self._close)
         self.cancel_button.allow_while_busy = True
@@ -3810,9 +4075,10 @@ class HelpSection:
         self.body = tk.Text(
             self.body_wrap, height=height, wrap=tk.WORD,
             font=(resolve_font_family(), 10),
-            foreground=COLORS["text_secondary"],
             state=tk.DISABLED,
         )
+        style_text_widget(self.body, padx=8, pady=6)
+        self.body.configure(fg=COLORS["text_secondary"])
         self.body_scroll = ttk.Scrollbar(
             self.body_wrap, orient=tk.VERTICAL, command=self.body.yview)
         self.body.configure(yscrollcommand=self.body_scroll.set)
@@ -3948,8 +4214,9 @@ class ResultTableDialog:
         tree_frame = ttk.Frame(main)
         tree_frame.pack(fill=tk.BOTH, expand=True)
         self.tree = ttk.Treeview(tree_frame, columns=keys, show="headings", height=16)
+        self.tree.column("#0", width=0, minwidth=0, stretch=False)
         for key, label, width, anchor in self.columns:
-            self.tree.heading(key, text=label)
+            self.tree.heading(key, text=label, anchor=anchor)
             self.tree.column(key, width=width, anchor=anchor)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         tree_scroll = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
@@ -4058,24 +4325,26 @@ class HelpDialog:
     def __init__(self, parent):
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("使用说明")
-        self.dialog.geometry("560x560")
         self.dialog.transient(parent)
         self.dialog.grab_set()
 
         main = ttk.Frame(self.dialog, padding=14)
         main.pack(fill=tk.BOTH, expand=True)
-        text = tk.Text(main, wrap=tk.WORD, font=(resolve_font_family(), 11))
+        footer = ttk.Frame(main)
+        footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+        ttk.Button(footer, text="关闭", command=self.dialog.destroy).pack(side=tk.RIGHT)
+        body = ttk.Frame(main)
+        body.pack(fill=tk.BOTH, expand=True)
+        text = tk.Text(body, width=56, wrap=tk.WORD, font=(resolve_font_family(), 11), spacing2=3)
+        style_text_widget(text, padx=10, pady=8)
         text.insert("1.0", self.HELP_TEXT)
         text.config(state=tk.DISABLED)
-        scrollbar = ttk.Scrollbar(main, orient=tk.VERTICAL, command=text.yview)
+        scrollbar = ttk.Scrollbar(body, orient=tk.VERTICAL, command=text.yview)
         text.configure(yscrollcommand=scrollbar.set)
         text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self.dialog.bind('<Escape>', lambda e: self.dialog.destroy())
-        self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() // 2) - (self.dialog.winfo_width() // 2)
-        y = (self.dialog.winfo_screenheight() // 2) - (self.dialog.winfo_height() // 2)
-        self.dialog.geometry(f"+{x}+{y}")
+        _place_dialog(self.dialog, 600, 560, min_w=480, min_h=400)
 
 
 class AnalysisGuideDialog:
@@ -4119,13 +4388,13 @@ class AnalysisGuideDialog:
     def __init__(self, parent):
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("分析指南")
-        self.dialog.geometry("520x560")
         self.dialog.transient(parent)
         self.dialog.grab_set()
 
         main = ttk.Frame(self.dialog, padding=14)
         main.pack(fill=tk.BOTH, expand=True)
-        text = tk.Text(main, wrap=tk.WORD, font=(resolve_font_family(), 11))
+        text = tk.Text(main, width=56, wrap=tk.WORD, font=(resolve_font_family(), 11), spacing2=3)
+        style_text_widget(text, padx=10, pady=8)
         text.insert("1.0", self.GUIDE_TEXT)
         text.config(state=tk.DISABLED)
         scrollbar = ttk.Scrollbar(main, orient=tk.VERTICAL, command=text.yview)
@@ -4133,10 +4402,7 @@ class AnalysisGuideDialog:
         text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self.dialog.bind('<Escape>', lambda e: self.dialog.destroy())
-        self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() // 2) - (self.dialog.winfo_width() // 2)
-        y = (self.dialog.winfo_screenheight() // 2) - (self.dialog.winfo_height() // 2)
-        self.dialog.geometry(f"+{x}+{y}")
+        _place_dialog(self.dialog, 580, 560, min_w=460, min_h=400)
 
 
 class ChangeoverDialog:
@@ -4151,16 +4417,12 @@ class ChangeoverDialog:
         self.result: Optional[Dict[str, Any]] = None
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("停机切换（换型）")
-        self.dialog.geometry("520x350")
         self.dialog.transient(parent)
         self.dialog.grab_set()
         self._create_widgets()
         self.dialog.bind('<Escape>', lambda e: self.dialog.destroy())
         self.dialog.bind('<Return>', lambda e: self._confirm())
-        self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() // 2) - (self.dialog.winfo_width() // 2)
-        y = (self.dialog.winfo_screenheight() // 2) - (self.dialog.winfo_height() // 2)
-        self.dialog.geometry(f"+{x}+{y}")
+        _place_dialog(self.dialog, 540, 380, min_w=460, min_h=300)
         self.dialog.wait_window()
 
     def _create_widgets(self) -> None:
@@ -4186,28 +4448,45 @@ class ChangeoverDialog:
             width=30,
         )
         self.station_combo.grid(row=0, column=1, sticky=tk.W, pady=5)
+        self.station_combo.bind("<<ComboboxSelected>>", lambda e: self._sync_default_minutes())
 
         ttk.Label(main, text="停机时长(分钟):").grid(
             row=1, column=0, sticky=tk.W, pady=5
         )
-        self.minutes_var = tk.StringVar(value="45")
-        ttk.Entry(main, textvariable=self.minutes_var, width=10).grid(
-            row=1, column=1, sticky=tk.W, pady=5
-        )
+        first_station = self.line.stations[0] if self.line and self.line.stations else None
+        self.minutes_var = tk.StringVar(value=default_changeover_minutes(first_station))
+        self.minutes_entry = ttk.Entry(main, textvariable=self.minutes_var, width=10)
+        self.minutes_entry.grid(row=1, column=1, sticky=tk.W, pady=5)
         ttk.Label(
             main,
-            text="当前加工完成后开始换型；暂停时需先恢复仿真。",
+            text="默认取所选工序的切换时间（未配置时取 45 分钟）；当前加工完成后开始换型。",
             foreground=COLORS["text_secondary"],
+            wraplength=480,
+            justify=tk.LEFT,
         ).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=5)
 
-        ttk.Button(main, text="提交换型请求", command=self._confirm).grid(
-            row=3, column=0, columnspan=2, sticky=tk.W, pady=10
+        btn_row = ttk.Frame(main)
+        btn_row.grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=10)
+        ttk.Button(
+            btn_row, text="提交换型请求", command=self._confirm, style="Primary.TButton"
+        ).pack(side=tk.LEFT)
+        ttk.Button(btn_row, text="取消", command=self.dialog.destroy).pack(
+            side=tk.LEFT, padx=(8, 0)
         )
         HelpSection(
             main,
             "使用说明",
             CHANGEOVER_HELP,
-        ).grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
+        ).grid(row=4, column=0, columnspan=2, sticky=tk.EW, pady=(8, 0))
+        main.columnconfigure(1, weight=1)
+
+    def _sync_default_minutes(self) -> None:
+        if not self.line:
+            return
+        text = self.station_var.get().strip()
+        station_id = text.split(" ")[0] if text else ""
+        station = self.line.get_station(station_id) if station_id else None
+        self.minutes_var.set(default_changeover_minutes(station))
 
     def _confirm(self) -> None:
         text = self.station_var.get()
@@ -4307,7 +4586,9 @@ class WizardDialog:
         self.btn_prev.pack(side=tk.LEFT)
         self.btn_cancel = ttk.Button(button_frame, text="取消", command=self._cancel)
         self.btn_cancel.pack(side=tk.LEFT, padx=5)
-        self.btn_next = ttk.Button(button_frame, text="下一步", command=self._next)
+        self.btn_next = ttk.Button(
+            button_frame, text="下一步", command=self._next, style="Primary.TButton"
+        )
         self.btn_next.pack(side=tk.RIGHT)
 
         self.step_label = ttk.Label(self.main_frame, style="Section.TLabel")
@@ -4543,6 +4824,7 @@ class WizardDialog:
         self.summary_text = tk.Text(
             summary_frame, height=12, width=70, wrap=tk.WORD, state=tk.DISABLED,
         )
+        style_text_widget(self.summary_text, padx=8, pady=6)
         summary_scroll = ttk.Scrollbar(summary_frame, command=self.summary_text.yview)
         self.summary_text.configure(yscrollcommand=summary_scroll.set)
         self.summary_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)

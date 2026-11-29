@@ -26,7 +26,7 @@ GUI布局：
 
 import tkinter as tk
 import os
-from tkinter import ttk, messagebox, filedialog, simpledialog
+from tkinter import ttk, filedialog
 from typing import Optional
 import threading
 import copy
@@ -71,6 +71,7 @@ from src.reporting import export_report
 from src.sensitivity import run_sensitivity
 from src.history import append_snapshot, build_snapshot
 from src.theme import COLORS, ToolTip, apply_theme, show_toast
+from src.ui_controls import cn_messagebox as messagebox, cn_simpledialog as simpledialog
 from src.version import PRODUCT_NAME, __version__
 
 
@@ -358,51 +359,60 @@ class MainWindow:
         self.kpi_dashboard.pack(fill=tk.X, pady=5)
         self.kpi_dashboard.set_run_state('stopped')
         
-        # 控制按钮
+        # 控制按钮：主路径「计算本班结果」放首位，右侧以竖线区分可选墙钟演示组。
         control_frame = ttk.Frame(bottom_frame)
         control_frame.pack(fill=tk.X)
+        control_primary_row = ttk.Frame(control_frame)
+        control_primary_row.pack(fill=tk.X)
+        control_overflow_row = ttk.Frame(control_frame)
         action_frame = ttk.Frame(bottom_frame)
         action_frame.pack(fill=tk.X, pady=(4, 0))
-        
-        # 开始按钮
-        self.btn_start = ttk.Button(
-            control_frame,
-            text="开始仿真",
-            command=self._btn_start_simulation,
-            style="Secondary.TButton",
-        )
-        self.btn_start.pack(side=tk.LEFT, padx=5)
+
+        # 主路径按钮：计算本班结果
         self.btn_compute = ttk.Button(
-            control_frame,
+            control_primary_row,
             text="计算本班结果",
             command=self._btn_compute_shift,
             style="Accent.TButton",
         )
-        self.btn_compute.pack(side=tk.LEFT, padx=5)
+        self.btn_compute.pack(side=tk.LEFT, padx=(0, 6))
         ToolTip(
             self.btn_compute,
             "立刻算完本班，不播放动画；完成后刷新本次产出、报警和 KPI 历史。",
         )
-        
+
+        ttk.Separator(control_primary_row, orient=tk.VERTICAL).pack(
+            side=tk.LEFT, fill=tk.Y, padx=(2, 8), pady=3
+        )
+
+        # 可选演示动画组：开始 / 暂停 / 停止 / 速度
+        self.btn_start = ttk.Button(
+            control_primary_row,
+            text="开始仿真",
+            command=self._btn_start_simulation,
+            style="Secondary.TButton",
+        )
+        self.btn_start.pack(side=tk.LEFT, padx=(0, 5))
+
         # 暂停按钮
         self.btn_pause = ttk.Button(
-            control_frame,
+            control_primary_row,
             text="暂停",
             command=self._btn_pause_simulation,
             state=tk.DISABLED,
             style="Secondary.TButton",
         )
-        self.btn_pause.pack(side=tk.LEFT, padx=5)
-        
+        self.btn_pause.pack(side=tk.LEFT, padx=(0, 5))
+
         # 停止按钮
         self.btn_stop = ttk.Button(
-            control_frame,
+            control_primary_row,
             text="停止",
             command=self._btn_stop_simulation,
             state=tk.DISABLED,
             style="Danger.TButton",
         )
-        self.btn_stop.pack(side=tk.LEFT, padx=5)
+        self.btn_stop.pack(side=tk.LEFT, padx=(0, 5))
 
         # 停机切换（换型）按钮（V3.3.1）
         self.btn_changeover = ttk.Button(
@@ -417,23 +427,40 @@ class MainWindow:
             self.btn_changeover,
             "仿真运行中，手动触发所选工序的换型停机（如更换型号或规格）",
         )
-        
-        # 速度选择
+
+        # 速度选择（父容器为 control_frame，窄窗口自动折至下一行，防止裁切）
         speed_frame = ttk.Frame(control_frame)
-        speed_frame.pack(side=tk.LEFT, padx=10)
-        
-        ttk.Label(speed_frame, text="速度:").pack(side=tk.LEFT)
+        speed_frame.pack(in_=control_primary_row, side=tk.LEFT, padx=(6, 0))
+
+        ttk.Label(speed_frame, text="演示速度:").pack(side=tk.LEFT, padx=(0, 4))
         self.speed_var = tk.StringVar(value="16")
         speed_combo = ttk.Combobox(
             speed_frame,
             textvariable=self.speed_var,
             values=["1", "2", "8", "16", "32", "64"],  # 添加32倍和64倍速
-            width=5,
+            width=4,
             state="readonly"
         )
         speed_combo.pack(side=tk.LEFT)
         self.speed_combo = speed_combo
         speed_combo.bind("<<ComboboxSelected>>", self._on_speed_changed)
+
+        speed_wrapped = [False]
+
+        def reflow_controls(event):
+            need_wrap = event.width < 500
+            if need_wrap == speed_wrapped[0]:
+                return
+            speed_wrapped[0] = need_wrap
+            speed_frame.pack_forget()
+            if need_wrap:
+                control_overflow_row.pack(fill=tk.X, pady=(4, 0))
+                speed_frame.pack(in_=control_overflow_row, side=tk.LEFT, padx=0)
+            else:
+                control_overflow_row.pack_forget()
+                speed_frame.pack(in_=control_primary_row, side=tk.LEFT, padx=(6, 0))
+
+        control_frame.bind('<Configure>', reflow_controls)
         
         self.btn_output_unit = ttk.Button(
             action_frame, text="产出单位", command=self._configure_output_unit)
@@ -924,7 +951,7 @@ class MainWindow:
                 widget: str(widget.cget("state"))
                 for widget in (
                     self.btn_start, self.btn_compute, self.btn_pause, self.btn_stop,
-                    self.btn_changeover, self.btn_save_scenario,
+                    self.btn_changeover, self.btn_output_unit, self.btn_save_scenario,
                     self.btn_config_shift, self.speed_combo,
                 )
             }
@@ -1246,6 +1273,8 @@ class MainWindow:
         self.config_panel.set_editable(not locked)
         self.canvas_view.drag_enabled = not locked
         self.btn_config_shift.config(state=tk.DISABLED if locked else tk.NORMAL)
+        if hasattr(self, "btn_output_unit"):
+            self.btn_output_unit.config(state=tk.DISABLED if locked else tk.NORMAL)
         self.btn_save_scenario.config(state=tk.DISABLED if locked else tk.NORMAL)
         self.btn_compute.config(state=tk.DISABLED if locked else tk.NORMAL)
         state = tk.DISABLED if locked else tk.NORMAL
@@ -1535,9 +1564,20 @@ class MainWindow:
     
     def _configure_output_unit(self) -> None:
         """配置离散产出标签，不转换物理数量。"""
-        if not self._can_change_configuration() or self.production_line is None:
+        if not self._can_change_configuration():
             return
-        from tkinter import simpledialog
+        if self.production_line is None:
+            messagebox.showinfo(
+                "提示",
+                "当前尚未加载产线，请先通过「文件 → 打开配置」或「快速配置向导」创建产线。",
+            )
+            return
+        if self.production_line.production_type == ProductionType.LIQUID_FILLING:
+            messagebox.showinfo(
+                "产出单位",
+                "液体批次固定按千克计算，不支持修改产出单位。",
+            )
+            return
         from src.utils import validate_production_line
         value = simpledialog.askstring(
             "产出单位", "单位标签（如件、台、套）；不执行数量换算。液体固定为千克。",
@@ -1584,8 +1624,9 @@ class MainWindow:
             self.production_line.worker_hourly_wage = dialog.result['worker_hourly_wage']
             
             self._mark_dirty()
-            # 更新KPI显示
+            # 更新KPI与页眉班次副标题
             self._update_kpi()
+            self._update_status_meta()
             
             self.status_bar.config(text="班次配置已更新")
     

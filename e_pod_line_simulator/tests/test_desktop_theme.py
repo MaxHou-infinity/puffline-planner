@@ -127,6 +127,7 @@ def test_modern_controls_and_small_window_workflows(monkeypatch, tmp_path):
         assert result.total_output > 0
         _check_alert_column(app)
         _check_scenario_and_form_details(app, monkeypatch, tmp_path)
+        _check_v352_ux_polish(app, monkeypatch)
         app.root.update()
         assert not errors
     finally:
@@ -250,3 +251,102 @@ def _check_scenario_and_form_details(app, monkeypatch, tmp_path):
     form_host.update()
     assert canvas.yview()[0] > 0
     form_host.destroy()
+
+
+def _check_v352_ux_polish(app, monkeypatch):
+    """v3.5.2 体验验收：中文确认框、主按钮首位、报警空态/滚动、术语 Esc 与窄画布防重叠。"""
+    import tkinter as tk
+    from src.gui_panels import GlossaryDialog, SaveScenarioDialog, build_template_line
+    from src.models import Alert
+    from src.templates import build_process_template
+    from src.ui_controls import ChineseMessageDialog, ChineseStringDialog
+
+    # 1. 主路径「计算本班结果」位于「开始仿真」左侧；主按钮与普通按钮同为 -13px 字号口径
+    app.root.geometry('1280x800+20+20')
+    app.production_line = build_template_line('standard')
+    app._update_display()
+    app.root.update()
+    assert app.btn_compute.winfo_rootx() < app.btn_start.winfo_rootx()
+    style = app.root._puffline_style
+    assert '-13' in str(style.lookup('Primary.TButton', 'font'))
+    assert '-13' in str(style.lookup('TButton', 'font'))
+
+    # 2. 中文确认框（是/否/取消）与中文输入框（确定/取消）键盘行为及父窗 grab 恢复
+    holder = tk.Toplevel(app.root)
+    holder.geometry('300x160+80+80')
+    holder.grab_set()
+    holder.update()
+    dlg = ChineseMessageDialog(
+        holder,
+        '未保存的修改',
+        '是否先保存？',
+        [('是', True, 'Primary.TButton'), ('否', False, 'Secondary.TButton'),
+         ('取消', None, 'Secondary.TButton')],
+        kind='question',
+        escape_value=None,
+    )
+    assert [btn.cget('text') for btn in dlg._buttons] == ['是', '否', '取消']
+    dlg.dialog.after(30, lambda: dlg._on_escape())
+    assert dlg.show() is None
+    assert holder.grab_current() == holder
+
+    str_dlg = ChineseStringDialog(holder, '产出单位', '输入单位标签', initialvalue='件')
+    assert str_dlg.btn_ok.cget('text') == '确定'
+    assert str_dlg.btn_cancel.cget('text') == '取消'
+    str_dlg.value_var.set('台')
+    str_dlg.dialog.after(30, lambda: str_dlg._confirm())
+    assert str_dlg.show() == '台'
+    assert holder.grab_current() == holder
+    holder.destroy()
+
+    # 3. 报警面板中文级别、滚动条、空态不误复制、复制文案恢复为「复制」
+    app.alert_panel.clear()
+    notices = []
+    monkeypatch.setattr(
+        'src.gui_panels.messagebox.showinfo', lambda *a, **k: notices.append(a)
+    )
+    assert '暂无分析提醒' in app.alert_panel.text_widget.get('1.0', 'end')
+    app.alert_panel._copy_alerts()
+    assert notices
+    app.alert_panel.add_alert(Alert('warning', 'warning', 's01', '缓冲堆积', '适当扩充缓冲'))
+    rendered = app.alert_panel.text_widget.get('1.0', 'end')
+    assert '[警告]' in rendered and 'WARNING' not in rendered
+    assert app.alert_panel.scrollbar.winfo_ismapped()
+
+    # 4. 术语说明支持 Escape 关闭、自动聚焦搜索框并展示完整释义
+    gloss = GlossaryDialog(app.root)
+    gloss.dialog.update()
+    assert gloss.dialog.bind('<Escape>')
+    assert gloss.detail_text.get('1.0', 'end').strip()
+    gloss.dialog.destroy()
+
+    # 5. 保存方案弹窗在多行描述框内按 Return 不误提交
+    class SaveProbe(SaveScenarioDialog):
+        def _create_widgets(self):
+            super()._create_widgets()
+
+            def exercise():
+                self.description_text.focus_set()
+                fake_event = type('Evt', (), {'widget': self.description_text})()
+                assert self._on_return_key(fake_event) is None
+                assert self.dialog.winfo_exists()
+                self._on_cancel()
+
+            self.dialog.after(40, exercise)
+
+    probe = SaveProbe(app.root, app.scenario_manager, app.production_line)
+    assert probe.result is None
+
+    # 6. 窄窗口液体批次画布：类型徽标、图例与中文批次摘要互不重叠
+    app.root.geometry('1000x620+20+20')
+    app.production_line = build_process_template('liquid_filling')
+    app._update_display()
+    app.root.update()
+    badge_box = app.canvas_view.bbox('type_badge')
+    legend_box = app.canvas_view.bbox('status_legend')
+    batch_box = app.canvas_view.bbox('batch_summary')
+    assert badge_box and legend_box and batch_box
+    assert badge_box[3] <= legend_box[1] + 2 or badge_box[2] <= legend_box[0]
+    assert legend_box[3] <= batch_box[1] + 2
+    batch_text = app.canvas_view.itemcget(app.canvas_view.batch_summary_ids[0], 'text')
+    assert '排队中' in batch_text and 'queued' not in batch_text

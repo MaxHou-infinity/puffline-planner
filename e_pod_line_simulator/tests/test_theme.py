@@ -56,3 +56,18 @@ def test_status_palette():
 def test_toast_available():
     assert hasattr(theme, 'Toast')
     assert callable(theme.show_toast)
+
+
+def test_stale_text_token_and_popup_clamping():
+    assert theme.COLORS['stale_text'] == '#B45309'
+    # 右下角溢出时左移并翻转到锚点上方
+    x, y = theme.clamp_popup_position(
+        x=1250, y=790, width=200, height=40, screen_w=1280, screen_h=800, anchor_y=760
+    )
+    assert x == 1280 - 200 - 8
+    assert y == 760 - 40 - 4
+    # 左上角负坐标夹紧到安全边距
+    x2, y2 = theme.clamp_popup_position(
+        x=-20, y=-10, width=120, height=30, screen_w=1280, screen_h=800
+    )
+    assert x2 == 8 and y2 == 8

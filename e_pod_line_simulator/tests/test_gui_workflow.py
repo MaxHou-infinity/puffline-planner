@@ -643,17 +643,87 @@ def test_hr_form_accepts_break_value_from_saved_configuration(monkeypatch, break
 ])
 def test_output_unit_edit_validates_and_invalidates_results(window, monkeypatch,
                                                            value, expected, dirty):
-    from tkinter import simpledialog
-    monkeypatch.setattr(simpledialog, 'askstring', lambda *args, **kwargs: value)
+    monkeypatch.setattr(gui_main.simpledialog, 'askstring', lambda *args, **kwargs: value)
     window._configure_output_unit()
     assert window.production_line.get_unit() == expected
     assert window._dirty == dirty
 
 
 def test_output_unit_cannot_change_during_running_simulation(window, monkeypatch):
-    from tkinter import simpledialog
     window.simulation_engine = NS(is_running=True, is_paused=False)
-    monkeypatch.setattr(simpledialog, 'askstring',
+    monkeypatch.setattr(gui_main.simpledialog, 'askstring',
                         lambda *args, **kwargs: pytest.fail('运行中不应打开单位编辑器'))
     window._configure_output_unit()
     assert window.production_line.get_unit() == '件'
+
+
+def test_output_unit_explains_liquid_and_empty_line_without_prompt(window, monkeypatch):
+    notices = []
+    monkeypatch.setattr(
+        gui_main.messagebox, 'showinfo', lambda *args, **kwargs: notices.append(args)
+    )
+    monkeypatch.setattr(
+        gui_main.simpledialog,
+        'askstring',
+        lambda *args, **kwargs: pytest.fail('液体或空产线不应打开单位输入框'),
+    )
+    window.production_line.production_type = ProductionType.LIQUID_FILLING
+    window._configure_output_unit()
+    assert notices and '千克' in notices[-1][1]
+
+    window.production_line = None
+    window._configure_output_unit()
+    assert len(notices) == 2 and '打开配置' in notices[-1][1]
+
+
+def test_lock_configuration_also_locks_output_unit_button(window):
+    window.config_panel = NS(set_editable=lambda enabled: None)
+    window.canvas_view = NS(drag_enabled=True)
+    window.btn_config_shift = Widget()
+    window.btn_output_unit = Widget()
+    window.btn_save_scenario = Widget()
+    window.btn_compute = Widget()
+    window._set_file_command_state = lambda *args: None
+    window.menubar = NS(entryconfig=lambda *args, **kwargs: None)
+
+    window._lock_configuration(True)
+    assert window.btn_output_unit.values['state'] == 'disabled'
+    window._lock_configuration(False)
+    assert window.btn_output_unit.values['state'] == 'normal'
+
+
+def test_shift_config_update_refreshes_status_meta_and_accepts_float_string(window, monkeypatch):
+    real_dialog_cls = gui_panels.ShiftConfigDialog
+    meta_calls = []
+    window._update_kpi = lambda: None
+    window._update_status_meta = lambda: meta_calls.append(True)
+    monkeypatch.setattr(
+        gui_panels,
+        'ShiftConfigDialog',
+        lambda *args, **kwargs: NS(
+            result={'shift_hours': 10, 'break_minutes': 45, 'worker_hourly_wage': 25.0}
+        ),
+    )
+    window._btn_config_shift()
+    assert window.production_line.shift_hours == 10
+    assert meta_calls == [True]
+
+    # ShiftConfigDialog 接受 JSON 浮点字符串 "8.0" 并对非法输入报中文错
+    dialog = real_dialog_cls.__new__(real_dialog_cls)
+    dialog.shift_hours_var = Widget('8.0')
+    dialog.break_minutes_var = Widget('60.0')
+    dialog.wage_var = Widget('20.0')
+    dialog.dialog = Widget()
+    dialog.result = None
+    errors = []
+    monkeypatch.setattr(gui_panels.messagebox, 'showerror', lambda *a, **k: errors.append(a))
+    dialog._btn_ok()
+    assert not errors
+    assert dialog.result == {'shift_hours': 8, 'break_minutes': 60, 'worker_hourly_wage': 20.0}
+
+    dialog.dialog = Widget()
+    dialog.result = None
+    dialog.shift_hours_var = Widget('abc')
+    dialog._btn_ok()
+    assert errors and '班次时长' in errors[-1][1]
+    assert 'invalid literal' not in errors[-1][1]

@@ -376,3 +376,59 @@ def test_about_dialog_class_and_urls():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     assert os.path.exists(os.path.join(repo_root, WECHAT_QR_PATH))
     assert os.path.exists(os.path.join(repo_root, WECHAT_QR_SMALL_PATH))
+
+
+def test_v352_chinese_formatting_and_canvas_helpers():
+    import pytest
+    from src.gui_canvas import (
+        compute_canvas_overlay_layout,
+        format_batch_status,
+        truncate_station_name,
+    )
+    from src.gui_panels import (
+        capacity_heading,
+        default_changeover_minutes,
+        format_alert_entry,
+        parse_float_field,
+        parse_int_field,
+    )
+    from src.models import Alert, BatchStatus, Station
+
+    # 所有批次状态均有中文标签，不暴露英文枚举值
+    for status in BatchStatus:
+        label = format_batch_status(status)
+        assert label != status.value
+        assert any('\u4e00' <= ch <= '\u9fff' for ch in label)
+
+    # 报警正文使用中文级别，不含英文 CRITICAL/WARNING/INFO
+    for severity, expected in (('critical', '严重'), ('warning', '警告'), ('info', '信息')):
+        entry = format_alert_entry(Alert(severity, severity, 's01', '测试消息', '检查瓶颈'))
+        assert f'[{expected}]' in entry
+        assert severity.upper() not in entry
+
+    # 长工序名截断防溢出
+    assert truncate_station_name('零件装配') == '零件装配'
+    truncated = truncate_station_name('高精密自动化超声波焊接装配工位')
+    assert truncated.endswith('…') and len(truncated) < 10
+
+    # 窄画布图例自动换行，液体批次摘要不与图例同行重叠
+    wide = compute_canvas_overlay_layout(900, 140, has_batch_summary=True)
+    narrow = compute_canvas_overlay_layout(440, 220, has_batch_summary=True)
+    assert wide['legend_y'] == 15 and wide['batch_y'] > wide['legend_y']
+    assert narrow['legend_y'] > 15 and narrow['batch_y'] > narrow['legend_y']
+    assert narrow['min_start_y'] > wide['min_start_y']
+
+    # 中文数值解析直指字段名，不吐英文 ValueError
+    assert parse_float_field(' 8.5 ', '单件加工时间') == 8.5
+    assert parse_float_field('', '机台节拍', allow_empty=True) is None
+    assert parse_int_field('3.0', '人员数量') == 3
+    with pytest.raises(ValueError, match='单件加工时间'):
+        parse_float_field('abc', '单件加工时间')
+    with pytest.raises(ValueError, match='人员数量'):
+        parse_int_field('2.5', '人员数量')
+
+    # 停机切换默认时长优先取工序切换时间，0 时回退 45
+    assert default_changeover_minutes(Station('s01', '装配', 20, 1, changeover_time=30)) == '30'
+    assert default_changeover_minutes(Station('s02', '包装', 20, 1, changeover_time=0)) == '45'
+    assert default_changeover_minutes(None) == '45'
+    assert capacity_heading('') == '产能/件'

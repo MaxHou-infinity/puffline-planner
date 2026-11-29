@@ -37,6 +37,7 @@ COLORS = {
     'button_primary_hover': '#204EC3',
     'danger_soft': '#FDEBEA',
     'danger_soft_hover': '#F8D7D5',
+    'stale_text': '#B45309',
     'disabled_text': '#B9C4D4',
 }
 
@@ -203,13 +204,13 @@ def apply_theme(root) -> dict:
     style.map('TButton', background=[('disabled', COLORS['bg']), ('active', COLORS['hover'])],
               foreground=[('disabled', COLORS['text_secondary'])],
               bordercolor=[('active', COLORS['border'])])
-    # 主操作使用蓝色，其余操作保持轻量。
+    # 主操作使用蓝色加粗且与其余按钮共用 -13px 字号，保证同行等高。
     style.configure(
         'Primary.TButton',
         background=COLORS['button_primary'],
         foreground=COLORS['surface'],
-        font=(family, 11),
-        padding=(8, 3),
+        font=(family, -13, 'bold'),
+        padding=(10, 3),
     )
     style.map(
         'Primary.TButton',
@@ -222,6 +223,7 @@ def apply_theme(root) -> dict:
         background=COLORS['danger_soft'],
         foreground=COLORS['danger_dark'],
         bordercolor=COLORS['danger_dark'],
+        font=(family, -13),
         padding=(8, 3),
     )
     style.map('Danger.TButton', background=[('active', COLORS['danger_soft_hover'])])
@@ -229,11 +231,16 @@ def apply_theme(root) -> dict:
         'Secondary.TButton',
         background=COLORS['surface'],
         foreground=COLORS['text'],
+        font=(family, -13),
         padding=(8, 3),
     )
     style.map('Secondary.TButton', background=[('active', COLORS['hover'])])
     style.configure(
-        'Accent.TButton', background=COLORS['primary'], foreground=COLORS['surface']
+        'Accent.TButton',
+        background=COLORS['primary'],
+        foreground=COLORS['surface'],
+        font=(family, -13, 'bold'),
+        padding=(10, 3),
     )
     style.map(
         'Accent.TButton',
@@ -301,6 +308,33 @@ def apply_theme(root) -> dict:
 
 
 
+def clamp_popup_position(
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    screen_w: int,
+    screen_h: int,
+    anchor_y: int = None,
+    margin: int = 8,
+) -> tuple:
+    """将悬浮提示或 Toast 坐标夹紧在屏幕可见范围内，避免边缘裁切。"""
+    max_x = max(margin, int(screen_w) - int(width) - margin)
+    clamped_x = max(margin, min(int(x), max_x))
+    clamped_y = int(y)
+    if clamped_y + int(height) + margin > int(screen_h):
+        if anchor_y is not None:
+            above = int(anchor_y) - int(height) - 4
+            if above >= margin:
+                clamped_y = above
+            else:
+                clamped_y = max(margin, int(screen_h) - int(height) - margin)
+        else:
+            clamped_y = max(margin, int(screen_h) - int(height) - margin)
+    clamped_y = max(margin, clamped_y)
+    return clamped_x, clamped_y
+
+
 class ToolTip:
     """
     轻量 Tooltip：悬停显示提示文本
@@ -318,35 +352,62 @@ class ToolTip:
         widget.bind('<Enter>', self._schedule, add='+')
         widget.bind('<Leave>', self._hide, add='+')
         widget.bind('<ButtonPress>', self._hide, add='+')
+        widget.bind('<Destroy>', self._hide, add='+')
 
     def _schedule(self, event=None) -> None:
         self._cancel()
-        self._after_id = self.widget.after(self.delay_ms, self._show)
+        try:
+            if self.widget.winfo_exists():
+                self._after_id = self.widget.after(self.delay_ms, self._show)
+        except tk.TclError:
+            self._after_id = None
 
     def _show(self) -> None:
         self._after_id = None
         if self._tip_window is not None:
             return
-        x = self.widget.winfo_rootx() + 8
-        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
-        self._tip_window = tk.Toplevel(self.widget)
-        self._tip_window.wm_overrideredirect(True)
-        self._tip_window.wm_geometry(f"+{x}+{y}")
-        tk.Label(
-            self._tip_window,
-            text=self.text,
-            justify='left',
-            bg=COLORS['text'],
-            fg=COLORS['surface'],
-            padx=6,
-            pady=3,
-            font=(resolve_font_family(), 10),
-        ).pack()
+        try:
+            if not self.widget.winfo_exists() or not self.widget.winfo_viewable():
+                return
+            anchor_x = self.widget.winfo_rootx()
+            anchor_y = self.widget.winfo_rooty()
+            x = anchor_x + 8
+            y = anchor_y + self.widget.winfo_height() + 4
+            self._tip_window = tk.Toplevel(self.widget)
+            self._tip_window.wm_overrideredirect(True)
+            tk.Label(
+                self._tip_window,
+                text=self.text,
+                justify='left',
+                wraplength=320,
+                bg=COLORS['text'],
+                fg=COLORS['surface'],
+                padx=8,
+                pady=4,
+                font=(resolve_font_family(), 10),
+            ).pack()
+            self._tip_window.update_idletasks()
+            x, y = clamp_popup_position(
+                x,
+                y,
+                self._tip_window.winfo_reqwidth(),
+                self._tip_window.winfo_reqheight(),
+                self.widget.winfo_screenwidth(),
+                self.widget.winfo_screenheight(),
+                anchor_y=anchor_y,
+            )
+            self._tip_window.wm_geometry(f"+{x}+{y}")
+        except tk.TclError:
+            self._hide()
 
     def _hide(self, event=None) -> None:
         self._cancel()
         if self._tip_window is not None:
-            self._tip_window.destroy()
+            try:
+                if self._tip_window.winfo_exists():
+                    self._tip_window.destroy()
+            except tk.TclError:
+                pass
             self._tip_window = None
 
     def _cancel(self) -> None:
@@ -367,24 +428,47 @@ class Toast:
     """
 
     def __init__(self, root, text: str, duration_ms: int = 2200):
-        top = tk.Toplevel(root)
-        top.overrideredirect(True)
-        top.attributes('-topmost', True)
-        label = tk.Label(
-            top,
-            text=text,
-            bg=COLORS['toast_bg'],
-            fg=COLORS['toast_fg'],
-            padx=16,
-            pady=10,
-            font=(resolve_font_family(), 11),
-        )
-        label.pack()
-        top.update_idletasks()
-        x = root.winfo_rootx() + root.winfo_width() - top.winfo_width() - 24
-        y = root.winfo_rooty() + root.winfo_height() - top.winfo_height() - 48
-        top.geometry(f"+{max(0, x)}+{max(0, y)}")
-        top.after(duration_ms, top.destroy)
+        try:
+            if not root.winfo_exists():
+                return
+            top = tk.Toplevel(root)
+            top.overrideredirect(True)
+            top.attributes('-topmost', True)
+            label = tk.Label(
+                top,
+                text=text,
+                bg=COLORS['toast_bg'],
+                fg=COLORS['toast_fg'],
+                highlightthickness=1,
+                highlightbackground=COLORS['border'],
+                padx=16,
+                pady=10,
+                font=(resolve_font_family(), 11),
+            )
+            label.pack()
+            top.update_idletasks()
+            raw_x = root.winfo_rootx() + root.winfo_width() - top.winfo_width() - 24
+            raw_y = root.winfo_rooty() + root.winfo_height() - top.winfo_height() - 48
+            x, y = clamp_popup_position(
+                raw_x,
+                raw_y,
+                top.winfo_width(),
+                top.winfo_height(),
+                root.winfo_screenwidth(),
+                root.winfo_screenheight(),
+            )
+            top.geometry(f"+{x}+{y}")
+
+            def _safe_destroy() -> None:
+                try:
+                    if top.winfo_exists():
+                        top.destroy()
+                except tk.TclError:
+                    pass
+
+            top.after(duration_ms, _safe_destroy)
+        except tk.TclError:
+            return
 
 
 def show_toast(root, text: str, duration_ms: int = 2200) -> None:

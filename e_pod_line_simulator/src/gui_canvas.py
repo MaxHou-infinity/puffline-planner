@@ -22,6 +22,77 @@ from src.utils import get_status_color, CANVAS_WIDTH, CANVAS_HEIGHT, STATION_WID
 from src.theme import COLORS, STATUS_LABELS, STATUS_SYMBOLS, status_soft, resolve_font_family
 
 
+BATCH_STATUS_LABELS = {
+    "queued": "排队中",
+    "mixing": "调配中",
+    "aging": "陈化中",
+    "filling": "灌装中",
+    "qc": "质检中",
+    "rework": "返工中",
+    "released": "已放行",
+    "rejected": "已隔离",
+}
+
+TYPE_BADGE_LABELS = {
+    "assembly": "类型：通用离散装配",
+    "liquid_filling": "类型：液体批次（配方、罐容、换型只读）",
+    "pouch_packaging": "类型：机台包装",
+}
+
+
+def format_batch_status(status) -> str:
+    """将批次状态枚举格式化为中文，避免画布露出原始英文枚举值。"""
+    raw = status.value if hasattr(status, "value") else str(status or "")
+    return BATCH_STATUS_LABELS.get(raw, raw)
+
+
+def truncate_station_name(name: str, max_units: float = 7.5) -> str:
+    """按视觉字符宽度截断工序名，防止超出 120px 节点卡片边界。"""
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    total = 0.0
+    for ch in text:
+        total += 0.55 if ord(ch) < 128 else 1.0
+    if total <= max_units:
+        return text
+    limit = max(1.0, max_units - 1.0)
+    used = 0.0
+    kept = []
+    for ch in text:
+        width = 0.55 if ord(ch) < 128 else 1.0
+        if used + width > limit:
+            break
+        kept.append(ch)
+        used += width
+    return "".join(kept) + "…"
+
+
+def compute_canvas_overlay_layout(
+    canvas_width: int,
+    type_badge_width: int,
+    has_batch_summary: bool = False,
+) -> Dict[str, int]:
+    """计算画布顶部徽标、状态图例与批次摘要的不重叠排版位置。"""
+    legend_width = 330
+    if canvas_width >= type_badge_width + legend_width + 36:
+        legend_x = canvas_width - legend_width - 12
+        legend_y = 15
+        batch_y = 34
+        min_start_y = 92 if has_batch_summary else 75
+    else:
+        legend_x = 12
+        legend_y = 34
+        batch_y = 54
+        min_start_y = 112 if has_batch_summary else 95
+    return {
+        "legend_x": max(12, legend_x),
+        "legend_y": legend_y,
+        "batch_y": batch_y,
+        "min_start_y": min_start_y,
+    }
+
+
 def format_capacity_text(capacity: float, unit: str) -> str:
     """产能文本（单位动态，V3.3 修复写死'颗'的问题）"""
     return f"{capacity:.0f} {unit}/h"
@@ -184,6 +255,8 @@ class CanvasView(tk.Canvas):
         self.bind("<B1-Motion>", self._on_drag_move)
         self.bind("<ButtonRelease-1>", self._on_drag_end)
         self.bind("<Button-3>", self._on_right_click)
+        self.bind("<Button-2>", self._on_right_click)
+        self.bind("<Control-Button-1>", self._on_right_click)
         self.bind("<Motion>", self._on_motion)
         self.bind("<MouseWheel>", self._on_mousewheel)
         self.bind("<Button-4>", lambda event: self.yview_scroll(-1, "units"))
@@ -266,8 +339,18 @@ class CanvasView(tk.Canvas):
             canvas_height = requested_height if requested_height > 1 else CANVAS_HEIGHT
         
         total_height = (num_rows - 1) * self.station_row_height
+        badge_text = TYPE_BADGE_LABELS.get(
+            production_line.production_type.value
+            if getattr(production_line, "production_type", None)
+            else "assembly",
+            "",
+        )
+        estimated_badge_w = int(sum(7 if ord(c) < 128 else 12 for c in badge_text)) + 16
+        has_batches = bool(getattr(production_line, "batches", None))
+        overlay = compute_canvas_overlay_layout(canvas_width, estimated_badge_w, has_batches)
+        self._overlay_layout = overlay
         start_y = (canvas_height - total_height) // 2
-        start_y = max(75, start_y)  # leave room for the status legend
+        start_y = max(overlay["min_start_y"], start_y)  # 给顶部图例/批次摘要留足空间
         
         # 蛇形布局：先计算所有工序的位置
         station_positions = {}  # 存储每个工序的坐标
@@ -344,12 +427,7 @@ class CanvasView(tk.Canvas):
         if not self.production_line:
             return
         family = resolve_font_family()
-        label_map = {
-            "assembly": "类型：通用离散装配",
-            "liquid_filling": "类型：液体批次（配方、罐容、换型只读）",
-            "pouch_packaging": "类型：机台包装",
-        }
-        text = label_map.get(self.production_line.production_type.value, "")
+        text = TYPE_BADGE_LABELS.get(self.production_line.production_type.value, "")
         self.type_badge_id = self.create_text(
             12, 12,
             text=text,
@@ -359,17 +437,27 @@ class CanvasView(tk.Canvas):
             tags=("type_badge",),
         )
 
+    def _batch_summary_text(self) -> str:
+        """构造中文批次状态摘要文本。"""
+        if not self.production_line or not self.production_line.batches:
+            return ""
+        lines = [
+            f"{b.id}: {format_batch_status(b.status)}"
+            for b in self.production_line.batches
+        ]
+        return "\n".join(lines)
+
     def _draw_batch_summary(self) -> None:
         """绘制批次状态摘要（简化批次甘特信息）"""
-        if not self.production_line or not self.production_line.batches:
+        text = self._batch_summary_text()
+        if not text:
             return
         family = resolve_font_family()
         canvas_width = self.winfo_width() if self.winfo_width() > 1 else CANVAS_WIDTH
-        lines = [f"{b.id}: {b.status.value}" for b in self.production_line.batches]
-        text = "\n".join(lines)
+        batch_y = getattr(self, "_overlay_layout", {}).get("batch_y", 34)
         self.batch_summary_ids = [
             self.create_text(
-                canvas_width - 12, 12,
+                canvas_width - 12, batch_y,
                 text=text,
                 anchor=tk.NE,
                 font=(family, 10),
@@ -381,18 +469,18 @@ class CanvasView(tk.Canvas):
 
     def refresh_batch_summary(self) -> None:
         """仿真后刷新批次状态摘要（清洗状态高亮一并体现）"""
-        if not self.production_line or not self.production_line.batches:
+        text = self._batch_summary_text()
+        if not text:
             return
         family = resolve_font_family()
         canvas_width = self.winfo_width() if self.winfo_width() > 1 else CANVAS_WIDTH
-        lines = [f"{b.id}: {b.status.value}" for b in self.production_line.batches]
-        text = "\n".join(lines)
+        batch_y = getattr(self, "_overlay_layout", {}).get("batch_y", 34)
         if self.batch_summary_ids:
             self.itemconfig(self.batch_summary_ids[0], text=text)
         else:
             self.batch_summary_ids = [
                 self.create_text(
-                    canvas_width - 12, 12,
+                    canvas_width - 12, batch_y,
                     text=text,
                     anchor=tk.NE,
                     font=(family, 10),
@@ -462,11 +550,11 @@ class CanvasView(tk.Canvas):
         # 绘制文本信息
         text_ids = []
 
-        # 工序名称（第一行）
+        # 工序名称（第一行，超长截断防溢出）
         text_id1 = self.create_text(
-            x, y - 24,
-            text=station.name,
-            font=(family, 12, 'bold'),
+            x, y - 19,
+            text=truncate_station_name(station.name),
+            font=(family, 11, 'bold'),
             fill=COLORS['text'],
             tags=(f"station_{station.id}", "station")
         )
@@ -474,7 +562,7 @@ class CanvasView(tk.Canvas):
 
         # 工人数量（第二行）
         text_id2 = self.create_text(
-            x, y - 4,
+            x, y - 2,
             text=f"{station.worker_count} 人",
             font=(family, 10),
             fill=COLORS['text'],
@@ -484,9 +572,9 @@ class CanvasView(tk.Canvas):
 
         # 产能（第三行）
         capacity = station.get_capacity()
-        unit = self.production_line.get_unit() if self.production_line else "颗"
+        unit = self.production_line.get_unit() if self.production_line else "件"
         text_id3 = self.create_text(
-            x, y + 15,
+            x, y + 14,
             text=format_capacity_text(capacity, unit),
             font=(family, 10),
             fill=COLORS['text'],
@@ -498,10 +586,10 @@ class CanvasView(tk.Canvas):
         if self.production_line:
             utilization = station.get_utilization(self._bottleneck_capacity)
             text_id4 = self.create_text(
-                x, y + 35,
+                x, y + 30,
                 text=f"能力指数 {utilization:.0%}",
-                font=(family, 10),
-                fill=COLORS['text'],
+                font=(family, 9),
+                fill=COLORS['text_secondary'],
                 tags=(f"station_{station.id}", "station")
             )
             text_ids.append(text_id4)
@@ -613,8 +701,8 @@ class CanvasView(tk.Canvas):
             arrow_length = 15
             arrow_width = 5
             
-            # 计算箭头方向（指向下游工序）
-            arrow_dx = end_x - points[-2]
+            # 计算箭头方向（指向下游工序，取倒数第二个曲线点）
+            arrow_dx = end_x - points[-4]
             arrow_dy = end_y - points[-3]
             arrow_len = (arrow_dx ** 2 + arrow_dy ** 2) ** 0.5
             
@@ -670,7 +758,7 @@ class CanvasView(tk.Canvas):
         
         wip_id = self.create_text(
             wip_x, wip_y,
-            text=f"WIP: 0 {self.production_line.get_unit() if self.production_line else '颗'}",
+            text=f"WIP: 0 {self.production_line.get_unit() if self.production_line else '件'}",
             font=(resolve_font_family(), 9),
             fill=COLORS['chart_primary'],
             tags=(f"wip_{from_station_id}_{to_station_id}", "wip")
@@ -718,7 +806,7 @@ class CanvasView(tk.Canvas):
             # 更新产能文本（如果有变化）
             if station.id in self.station_texts and len(self.station_texts[station.id]) >= 3:
                 capacity = station_state.get('capacity', station.get_capacity())
-                unit = self.production_line.get_unit() if self.production_line else "颗"
+                unit = self.production_line.get_unit() if self.production_line else "件"
                 self.itemconfig(
                     self.station_texts[station.id][2],
                     text=format_capacity_text(capacity, unit),
@@ -732,7 +820,7 @@ class CanvasView(tk.Canvas):
             key = f"{from_station.id}_{to_station.id}"
             if key in self.wip_labels:
                 wip = state.station_states.get(to_station.id, {}).get('wip', 0)
-                unit = self.production_line.get_unit() if self.production_line else "颗"
+                unit = self.production_line.get_unit() if self.production_line else "件"
                 self.itemconfig(self.wip_labels[key], text=f"WIP: {wip} {unit}")
 
         # 刷新批次状态（烟油）
@@ -742,12 +830,20 @@ class CanvasView(tk.Canvas):
     def _draw_status_legend(self, canvas_width: int) -> None:
         """A compact legend that does not rely on color alone."""
         family = resolve_font_family()
-        x = max(12, canvas_width - 340)
+        overlay = getattr(self, "_overlay_layout", None) or compute_canvas_overlay_layout(
+            canvas_width, 140, False
+        )
+        x = overlay["legend_x"]
+        y = overlay["legend_y"]
         for status in ('idle', 'running', 'waiting', 'blocked', 'changeover'):
-            self.create_oval(x, 11, x + 9, 20, fill=get_status_color(status), outline='')
+            self.create_oval(
+                x, y - 4, x + 9, y + 5, fill=get_status_color(status), outline='',
+                tags=("status_legend",),
+            )
             self.create_text(
-                x + 13, 15, anchor=tk.W, text=STATUS_LABELS[status],
+                x + 13, y, anchor=tk.W, text=STATUS_LABELS[status],
                 font=(family, 8), fill=COLORS['text_secondary'],
+                tags=("status_legend",),
             )
             x += 66
     
