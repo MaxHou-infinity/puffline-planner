@@ -293,3 +293,4 @@ python -m pytest tests -q \
 - 2026-11-29（Asia/Shanghai）：FaFa 复审通过（收紧「删除 `logs.md`」与把 `scenarios.json` 当成死文档随手删除等建议）；Mini 审阅通过，并作出第六节五项决定。正式文件定为 `docs/roadmap-v3.5.3.md`。
 - 2026-11-29（Asia/Shanghai）：按选项 1 将本路线图与 D1–D4 文档清理一并写入 `main`（不升版本、不打 tag、不移动 `v3.5.2`，不启动 P1 / P2 代码改动）。P1 应在文档前置落地后尽快跟进。
 - 2026-11-29（Asia/Shanghai）：**D1–D4 已完成**。docs-only 前置合入 `main`，提交全 SHA `460e79209096f49999db56b39f9f64235ea5140f`（短 SHA `460e792`），父提交 `84578dacb438b1f5e272709af930d97547961918`（`84578da`）。该提交包含 10 个文件：新增 `docs/roadmap-v3.5.3.md`，并修改 `AGENTS.md`、`README.md`、`CHANGELOG.md`、`docs/roadmap-v3.5.2.md`、`docs/user-guide.md`、`CONTRIBUTING.md`、`.github/ISSUE_TEMPLATE/bug_report.yml`、`docs/design/ui-a-spec.md`、`logs.md`。`e_pod_line_simulator/src/version.py` 仍为 `3.5.2`；注释标签 `v3.5.2` 仍指向 `16ef86e12fd341abe12735b20c0ae885a7631ddf`。未改源码、启动器、打包或测试。P1 / P2 尚未开始。
+- 2026-11-29（Asia/Shanghai）：在本路线图中明确标注 **D1–D4 已完成**，本状态记录提交为 （）。
