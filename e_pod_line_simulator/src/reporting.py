@@ -588,11 +588,14 @@ def export_hr_report(summary: dict, file_path: str) -> bool:
     try:
         import pandas as pd
         costs = summary.get("costs", {})
+        unit = summary.get("unit") or "单位"
+        per_unit_cost = costs.get("per_unit_labor_cost")
+        per_unit_display = "不可计算" if per_unit_cost is None else per_unit_cost
 
         overview_df = pd.DataFrame([
-            ["目标日产量", summary.get("daily_target", 0)],
+            [f"目标日产量({unit})", summary.get("daily_target", 0)],
             ["每日有效工时(小时)", summary.get("effective_hours_per_day", 0)],
-            ["每小时需求", summary.get("required_hourly", 0)],
+            [f"每小时需求({unit}/h)", summary.get("required_hourly", 0)],
             ["每班最低岗位人数", summary.get("headcount_per_shift", 0)],
             ["每日班组数", summary.get("shifts_per_day", 1)],
             ["每班覆盖编制(含缺勤)", summary.get("covered_headcount_per_shift", 0)],
@@ -603,29 +606,49 @@ def export_hr_report(summary: dict, file_path: str) -> bool:
             ["约束说明", "；".join(summary.get("constraints", []))],
             ["当前在岗合计", summary.get("current_total", 0)],
             ["富余人数(在岗−覆盖编制)", summary.get("excess_headcount", 0)],
-            ["一次性招聘建议", summary.get("one_time_hiring", 0)],
+            ["一次性招聘建议(扣除全部计划到岗)", summary.get("one_time_hiring", 0)],
             ["初始缺口(覆盖编制−在岗)", summary.get("initial_gap", 0)],
             ["覆盖编制达产天数", summary.get("days_to_full") if summary.get("days_to_full") is not None
              else "计划内无法达产"],
         ], columns=["指标", "值"])
 
+        derivation_columns = [
+            "工序",
+            "是否瓶颈",
+            "配置人数",
+            "单件耗时(秒)",
+            "机台节拍(秒)",
+            "机台数",
+            "输入OEE（节拍折减）",
+            "效率",
+            "切换+清洗(分钟)",
+            "协作模式",
+            f"工序产能({unit}/h)",
+            f"单人产能({unit}/h)",
+            "需求人数",
+        ]
         derivation_df = pd.DataFrame([
             {
                 "工序": d.get("name", ""),
                 "是否瓶颈": "是" if d.get("is_bottleneck") else "",
                 "配置人数": d.get("configured", 0),
                 "单件耗时(秒)": d.get("process_time", 0),
-                "机台节拍(秒)": d.get("machine_takt") or "",
+                "机台节拍(秒)": d.get("machine_takt") if d.get("machine_takt") is not None else "",
+                "机台数": (
+                    d.get("machine_count", 1)
+                    if d.get("machine_takt") is not None
+                    else ""
+                ),
                 "输入OEE（节拍折减）": d.get("oee", 0),
                 "效率": d.get("efficiency", 0),
                 "切换+清洗(分钟)": d.get("changeover_minutes", 0),
                 "协作模式": d.get("collaboration", ""),
-                "工序产能(/h)": d.get("capacity", 0),
-                "单人产能(/h)": d.get("per_head", 0),
+                f"工序产能({unit}/h)": d.get("capacity", 0),
+                f"单人产能({unit}/h)": d.get("per_head", 0),
                 "需求人数": d.get("needed", 0),
             }
             for d in summary.get("station_derivation", [])
-        ])
+        ], columns=derivation_columns)
 
         role_df = pd.DataFrame([
             {"工种": role, "每班人数": summary.get("headcount_by_role_per_shift", {}).get(role, n),
@@ -652,7 +675,7 @@ def export_hr_report(summary: dict, file_path: str) -> bool:
             ["月人力成本(元)", costs.get("monthly_labor_cost", 0)],
             ["月招聘/培训(元)", costs.get("monthly_recruit_training", 0)],
             ["月总成本(元)", costs.get("monthly_total", 0)],
-            ["单位人力成本(元/单位)", costs.get("per_unit_labor_cost", 0)],
+            [f"单位人力成本(元/{unit})", per_unit_display],
         ], columns=["指标", "值"])
 
         gap_rows = []
@@ -663,7 +686,9 @@ def export_hr_report(summary: dict, file_path: str) -> bool:
                 "本周新增需求": row.get("new_gap", 0),
                 **{f"缺口_{role}": v for role, v in row.get("gap", {}).items()},
             })
-        gap_df = pd.DataFrame(gap_rows)
+        gap_df = pd.DataFrame(gap_rows) if gap_rows else pd.DataFrame(
+            columns=["周", "周底还缺(累计)", "本周新增需求"]
+        )
 
         directory = os.path.dirname(file_path)
         if directory and not os.path.exists(directory):
@@ -678,25 +703,31 @@ def export_hr_report(summary: dict, file_path: str) -> bool:
             gap_df.to_excel(writer, sheet_name="招聘缺口", index=False)
 
         from openpyxl import load_workbook
-        from openpyxl.styles import Font
+        from openpyxl.styles import Font, PatternFill
 
         workbook = load_workbook(file_path)
         header_font = Font(bold=True, color="FFFFFF")
+        header_fill = PatternFill(
+            start_color="1F2329", end_color="1F2329", fill_type="solid"
+        )
         for sheet_name, widths in (
-            ("概览", [36, 20]),
-            ("计算明细", [16, 9, 9, 12, 12, 8, 8, 13, 10, 12, 12, 9]),
-            ("人力需求", [24, 12]),
+            ("概览", [36, 24]),
+            ("计算明细", [16, 9, 10, 13, 13, 9, 18, 8, 15, 12, 14, 14, 10]),
+            ("人力需求", [24, 12, 14, 14]),
             ("当前在岗", [24, 12]),
             ("成本", [30, 18]),
             ("招聘缺口", [10, 14, 14]),
         ):
             worksheet = workbook[sheet_name]
-            for cell in worksheet[1]:
-                cell.font = header_font
-            for idx, width in enumerate(widths, 1):
-                worksheet.column_dimensions[
-                    worksheet.cell(row=1, column=idx).column_letter
-                ].width = width
+            for idx, cell in enumerate(worksheet[1], 1):
+                if cell.value is not None:
+                    cell.font = header_font
+                    cell.fill = header_fill
+                if idx <= len(widths):
+                    width = widths[idx - 1]
+                else:
+                    width = max(16, len(str(cell.value or "")) + 6)
+                worksheet.column_dimensions[cell.column_letter].width = width
             worksheet.freeze_panes = "A2"
         workbook.save(file_path)
         return True
@@ -740,6 +771,9 @@ def export_hr_pdf(summary: dict, file_path: str) -> bool:
         )
 
         costs = summary.get("costs", {})
+        unit = summary.get("unit") or "单位"
+        per_unit_cost = costs.get("per_unit_labor_cost")
+        per_unit_text = "不可计算" if per_unit_cost is None else f"{per_unit_cost:.4f}"
 
         def _table(rows, widths, header=True):
             header_style = ParagraphStyle("HRHeaderCell", parent=body_style, textColor=colors.white)
@@ -772,9 +806,9 @@ def export_hr_pdf(summary: dict, file_path: str) -> bool:
         ]
         overview_rows = [
             ["指标", "值"],
-            ["目标日产量", summary.get("daily_target", 0)],
+            [f"目标日产量({unit})", summary.get("daily_target", 0)],
             ["每日有效工时(小时)", summary.get("effective_hours_per_day", 0)],
-            ["每小时需求", summary.get("required_hourly", 0)],
+            [f"每小时需求({unit}/h)", summary.get("required_hourly", 0)],
             ["每班最低岗位人数", summary.get("headcount_per_shift", 0)],
             ["每日班组数", summary.get("shifts_per_day", 1)],
             ["每班覆盖编制(含缺勤)", summary.get("covered_headcount_per_shift", 0)],
@@ -785,7 +819,7 @@ def export_hr_pdf(summary: dict, file_path: str) -> bool:
             ["约束说明", "；".join(summary.get("constraints", []))],
             ["当前在岗合计", summary.get("current_total", 0)],
             ["富余人数(在岗−覆盖编制)", summary.get("excess_headcount", 0)],
-            ["一次性招聘建议", summary.get("one_time_hiring", 0)],
+            ["一次性招聘建议(扣除全部计划到岗)", summary.get("one_time_hiring", 0)],
             ["覆盖编制达产天数", summary.get("days_to_full") if summary.get("days_to_full") is not None
              else "计划内无法达产"],
         ]
@@ -793,19 +827,28 @@ def export_hr_pdf(summary: dict, file_path: str) -> bool:
         story.append(Spacer(1, 4 * mm))
         story.append(Paragraph("二、计算明细", body_style))
         story.append(Spacer(1, 2 * mm))
-        derivation_rows = [["工序", "配置", "单人产能", "需求", "备注"]]
-        derivation_rows += [
-            [
+        derivation_rows = [["工序", "配置", f"单人产能({unit}/h)", "需求", "备注"]]
+        for d in summary.get("station_derivation", []):
+            is_machine = d.get("machine_takt") is not None
+            config_text = (
+                f"{d.get('configured', 0)}人/{d.get('machine_count', 1)}台"
+                if is_machine
+                else f"{d.get('configured', 0)}人"
+            )
+            notes = []
+            if d.get("is_bottleneck"):
+                notes.append("瓶颈")
+            if is_machine:
+                notes.append(f"机台节拍{d['machine_takt']}s")
+            derivation_rows.append([
                 d.get("name", ""),
-                str(d.get("configured", 0)),
-                f"{d.get('per_head', 0)}/h",
+                config_text,
+                f"{d.get('per_head', 0)} {unit}/h",
                 str(d.get("needed", 0)),
-                "瓶颈" if d.get("is_bottleneck") else "",
-            ]
-            for d in summary.get("station_derivation", [])
-        ]
+                "；".join(notes),
+            ])
         story.append(_table(
-            derivation_rows, [55 * mm, 20 * mm, 45 * mm, 20 * mm, 30 * mm]
+            derivation_rows, [48 * mm, 24 * mm, 42 * mm, 18 * mm, 38 * mm]
         ))
         story.append(Spacer(1, 4 * mm))
         story.append(Paragraph("三、人力需求（按工种）", body_style))
@@ -826,8 +869,10 @@ def export_hr_pdf(summary: dict, file_path: str) -> bool:
             ["总人数", costs.get("headcount", 0)],
             ["在岗覆盖人数（含缺勤）", costs.get("covered_headcount", 0)],
             ["日人力成本(元)", costs.get("daily_labor_cost", 0)],
+            ["月人力成本(元)", costs.get("monthly_labor_cost", 0)],
+            ["月招聘/培训(元)", costs.get("monthly_recruit_training", 0)],
             ["月总成本(元)", costs.get("monthly_total", 0)],
-            ["单位人力成本(元/单位)", costs.get("per_unit_labor_cost", 0)],
+            [f"单位人力成本(元/{unit})", per_unit_text],
         ]
         story.append(_table(cost_rows, [80 * mm, 40 * mm]))
         story.append(Spacer(1, 4 * mm))
@@ -845,7 +890,8 @@ def export_hr_pdf(summary: dict, file_path: str) -> bool:
         story.append(_table(gap_rows, [30 * mm, 70 * mm, 70 * mm]))
         story.append(Spacer(1, 4 * mm))
         story.append(Paragraph(
-            f"六、结论：一次性招聘建议 {summary.get('one_time_hiring', 0)} 人；"
+            f"六、结论：扣除当前在岗及全部周计划到岗后，一次性招聘建议 "
+            f"{summary.get('one_time_hiring', 0)} 人；"
             + (f"预计 {summary['days_to_full']} 天满足覆盖编制。"
                if summary.get('days_to_full') is not None else "当前招聘/培训计划内无法达产。"),
             body_style,

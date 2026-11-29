@@ -727,3 +727,203 @@ def test_shift_config_update_refreshes_status_meta_and_accepts_float_string(wind
     dialog._btn_ok()
     assert errors and '班次时长' in errors[-1][1]
     assert 'invalid literal' not in errors[-1][1]
+
+
+class _TextWidget(Widget):
+    def get(self, *args):
+        return self.text
+
+
+def _make_hr_dialog(line, **overrides):
+    from src.gui_panels import HrPlanningDialog
+
+    dialog = HrPlanningDialog.__new__(HrPlanningDialog)
+    dialog.line = line
+    dialog.dialog = None
+    roles = dialog._line_roles()
+    dialog._single_role = len(roles) <= 1
+    dialog._single_role_name = (
+        next(iter(roles)) if len(roles) == 1 else JobRole.GENERAL.value
+    )
+    defaults = {
+        'target_var': str(int(line.calculate_daily_output())) if line.stations else '100',
+        'shifts_var': '1',
+        'shift_hours_var': str(line.shift_hours),
+        'break_var': str(line.break_minutes),
+        'overtime_var': '0',
+        'wage_var': str(line.worker_hourly_wage),
+        'social_var': '0.30',
+        'absence_var': '0',
+        'turnover_var': '0',
+        'ramp_var': '90',
+        'recruit_cost_var': '0',
+        'training_cost_var': '0',
+    }
+    defaults.update(overrides)
+    for name, value in defaults.items():
+        setattr(dialog, name, Widget(value))
+    dialog.current_text = _TextWidget('')
+    dialog.hiring_text = _TextWidget('')
+    dialog.result_text = _TextWidget('')
+    dialog.summary = None
+    return dialog
+
+
+def test_hr_pouch_packaging_single_role_fill_parse_and_compute(monkeypatch):
+    from src.templates import build_process_template
+
+    line = build_process_template('pouch_packaging')
+    dialog = _make_hr_dialog(line)
+    errors = []
+    captured_rows = []
+    monkeypatch.setattr(gui_panels.messagebox, 'showerror', lambda *a, **k: errors.append(a))
+    monkeypatch.setattr(
+        gui_panels,
+        'ResultTableDialog',
+        lambda parent, title, columns, rows: captured_rows.extend(rows),
+    )
+
+    dialog._fill_current()
+    assert dialog.current_text.text == '3'
+    assert dialog._parse_current() == {'packaging_operator': 3}
+
+    dialog.hiring_text.insert('1.0', '1,2')
+    assert dialog._parse_hiring() == [(1, 'packaging_operator', 2)]
+    dialog.hiring_text.delete('1.0')
+
+    assert dialog._compute() is True
+    assert not errors
+    s = dialog.summary
+    assert s['feasible'] is True
+    assert s['initial_gap'] == 0
+    assert s['excess_headcount'] == 0
+    assert s['one_time_hiring'] == 0
+    assert s['current_headcount'] == {'packaging_operator': 3}
+    assert 'general' not in s['current_headcount']
+    assert '通用（合计）' not in dialog.result_text.text
+    assert '包装机手（packaging_operator）' in dialog.result_text.text
+    assert all(row['item'] != '通用（合计）' for row in captured_rows)
+
+
+def test_hr_turnover_and_recruit_training_cost_change_monthly_total(monkeypatch):
+    line = build_template_line('simple')
+    captured_rows = []
+    monkeypatch.setattr(
+        gui_panels,
+        'ResultTableDialog',
+        lambda parent, title, columns, rows: captured_rows.extend(rows),
+    )
+
+    dialog_zero = _make_hr_dialog(
+        line, turnover_var='0.2', recruit_cost_var='0', training_cost_var='0',
+    )
+    assert dialog_zero._compute() is True
+    assert dialog_zero.summary['costs']['monthly_recruit_training'] == 0.0
+
+    dialog_paid = _make_hr_dialog(
+        line, turnover_var='0.2', recruit_cost_var='500', training_cost_var='300',
+    )
+    assert dialog_paid._compute() is True
+    c_zero = dialog_zero.summary['costs']
+    c_paid = dialog_paid.summary['costs']
+    assert c_paid['monthly_recruit_training'] > 0
+    assert c_paid['monthly_total'] == pytest.approx(
+        c_zero['monthly_labor_cost'] + c_paid['monthly_recruit_training']
+    )
+    assert f"月招聘/培训成本：{c_paid['monthly_recruit_training']} 元" in (
+        dialog_paid.result_text.text
+    )
+    row_map = {row['item']: row['value'] for row in captured_rows}
+    assert row_map['月招聘/培训成本'] == f"{c_paid['monthly_recruit_training']} 元"
+
+
+def test_hr_form_parses_float_ints_and_rejects_bad_lines_and_unknown_roles(monkeypatch):
+    from src.models import create_pouch_line
+
+    line = build_template_line('simple')
+    dialog = _make_hr_dialog(line, shifts_var='1.0', ramp_var='90.0')
+    dialog.current_text.insert('1.0', '7.0')
+    errors = []
+    monkeypatch.setattr(gui_panels.messagebox, 'showerror', lambda *a, **k: errors.append(a))
+    monkeypatch.setattr(gui_panels, 'ResultTableDialog', lambda *a, **k: None)
+
+    assert dialog._compute() is True
+    assert not errors
+    assert dialog.summary['current_headcount'] == {'general': 7}
+
+    # 中文冒号可正常解析，不抛英文错也不静默丢行
+    dialog.current_text.insert('1.0', 'general：5')
+    assert dialog._parse_current() == {'general': 5}
+
+    # 非整数班次给出指明中文栏位的错误，不出现英文 invalid literal
+    dialog.shifts_var = Widget('1.5')
+    assert dialog._compute() is False
+    assert errors and '班次数' in errors[-1][1]
+    assert 'invalid literal' not in errors[-1][1]
+    dialog.shifts_var = Widget('1')
+
+    # 坏行与未知工种必须显式报错，而不是静默丢弃或算成富余
+    for bad_current in ('bad line\ngeneral:2', 'genral:3', 'general:2\ngeneral:3'):
+        dialog.current_text.insert('1.0', bad_current)
+        with pytest.raises(ValueError):
+            dialog._parse_current()
+
+    for bad_hiring in ('1:general:2', '1,2,3,4', '1,unknown_role,2', '0,general,2'):
+        dialog.hiring_text.insert('1.0', bad_hiring)
+        with pytest.raises(ValueError):
+            dialog._parse_hiring()
+
+    # 多工种产线禁止省略工种
+    multi_dialog = _make_hr_dialog(create_pouch_line())
+    multi_dialog.current_text.insert('1.0', '5')
+    with pytest.raises(ValueError, match='多个工种'):
+        multi_dialog._parse_current()
+    multi_dialog.hiring_text.insert('1.0', '1,2')
+    with pytest.raises(ValueError, match='多工种'):
+        multi_dialog._parse_hiring()
+
+
+def test_hr_render_infeasible_unit_cost_and_machine_takt_details(monkeypatch):
+    from src.models import create_pouch_line
+
+    line = create_pouch_line()
+    dialog = _make_hr_dialog(line, target_var='1000000', absence_var='0.1')
+    captured_rows = []
+    monkeypatch.setattr(
+        gui_panels,
+        'ResultTableDialog',
+        lambda parent, title, columns, rows: captured_rows.extend(rows),
+    )
+
+    assert dialog._compute() is True
+    text = dialog.result_text.text
+    assert 'None' not in text
+    assert '单位人力成本：不可计算' in text
+    assert '机台节拍 1.5s（2 台）' in text
+    assert '单件耗时 1.0s' not in text
+    assert '×切换' not in text
+    assert '袋' in text
+    assert '人/班' in text
+    assert '.0 人/班' not in text
+    assert '按首周一次性补齐' not in text
+
+    row_map = {row['item']: row['value'] for row in captured_rows}
+    assert row_map['单位人力成本'] == '不可计算'
+    assert all('None' not in str(row['value']) for row in captured_rows)
+
+
+def test_menu_hr_planning_blocks_empty_line_without_opening_dialog(window, monkeypatch):
+    from src.models import ProductionLine
+
+    warnings = []
+    monkeypatch.setattr(
+        gui_main.messagebox, 'showwarning', lambda *a, **k: warnings.append(a)
+    )
+    monkeypatch.setattr(
+        gui_main,
+        'HrPlanningDialog',
+        lambda *a, **k: pytest.fail('空工序产线不应打开人力规划对话框'),
+    )
+    window.production_line = ProductionLine('空产线')
+    window._menu_hr_planning()
+    assert warnings and '工序' in warnings[-1][1]

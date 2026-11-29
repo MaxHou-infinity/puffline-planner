@@ -2603,6 +2603,42 @@ class AboutDialog:
         webbrowser.open("file://" + os.path.abspath(WECHAT_QR_PATH))
 
 
+_HR_ROLE_ALIASES = {
+    **{label.replace(" ", "").lower(): code for code, label in JOB_ROLE_LABELS.items()},
+    "调香师": JobRole.MIXER.value,
+    "化验员": JobRole.QC_TECHNICIAN.value,
+    "通用": JobRole.GENERAL.value,
+}
+
+
+def _format_hr_role(role: str) -> str:
+    """工种展示标签：优先给出中文名并保留工种代码，便于输入对照。"""
+    label = JOB_ROLE_LABELS.get(role)
+    return f"{label}（{role}）" if label else role
+
+
+def _format_hr_station_params(derivation: Dict[str, Any]) -> str:
+    """格式化人力规划工序参数，机台工序显示生效节拍和台数，避免误读乘法符号。"""
+    if derivation.get("machine_takt") is not None:
+        takt_text = (
+            f"机台节拍 {derivation['machine_takt']}s"
+            f"（{derivation.get('machine_count', 1)} 台）"
+        )
+    else:
+        takt_text = f"单件耗时 {derivation['process_time']}s"
+    return (
+        f"{takt_text}，OEE {derivation['oee']}，效率 {derivation['efficiency']}，"
+        f"切换/清洗 {derivation['changeover_minutes']}min"
+    )
+
+
+def _format_hr_unit_cost(value, unit: str) -> str:
+    """格式化单位人力成本；产能不可行时返回「不可计算」，不输出 None。"""
+    if value is None:
+        return format_cost(None)
+    return f"{format_cost(value, digits=4)} 元/{unit}"
+
+
 class HrPlanningDialog:
     """
     人力规划对话框（V3.2） - 面向 HRBP/HR
@@ -2632,11 +2668,58 @@ class HrPlanningDialog:
         )
         self.dialog.wait_window()
 
+    def _line_roles(self) -> set:
+        line = getattr(self, "line", None)
+        if not line:
+            return set()
+        station_roles = {
+            s.job_role.value if s.job_role else JobRole.GENERAL.value
+            for s in line.stations
+        }
+        labor_roles = set(line.labor_config.keys())
+        return station_roles | labor_roles
+
+    def _is_single_role(self) -> bool:
+        if hasattr(self, "_single_role"):
+            return bool(self._single_role)
+        return len(self._line_roles()) <= 1
+
+    def _resolve_default_role(self) -> str:
+        role_name = getattr(self, "_single_role_name", None)
+        if role_name:
+            return role_name
+        roles = self._line_roles()
+        if len(roles) == 1:
+            return next(iter(roles))
+        return JobRole.GENERAL.value
+
+    def _normalize_role(self, raw_role: str, context: str) -> str:
+        text = str(raw_role or "").strip()
+        if not text:
+            raise ValueError(f"{context}工种不能为空")
+        line_roles = self._line_roles()
+        valid_roles = line_roles if line_roles else {role.value for role in JobRole}
+        if text in valid_roles:
+            return text
+        lowered = text.lower()
+        if lowered in valid_roles:
+            return lowered
+        alias = _HR_ROLE_ALIASES.get(text.replace(" ", "").lower())
+        if alias and alias in valid_roles:
+            return alias
+        valid_text = "、".join(_format_hr_role(r) for r in sorted(valid_roles))
+        raise ValueError(
+            f"{context}包含未知或当前产线未配置的工种「{text}」（当前可用工种：{valid_text}）"
+        )
+
     def _create_widgets(self) -> None:
         line = self.line
-        station_roles = {s.job_role.value for s in (line.stations if line else [])}
-        labor_roles = set(line.labor_config.keys()) if line else set()
-        self._single_role = len(station_roles | labor_roles) <= 1
+        all_roles = self._line_roles()
+        self._single_role = len(all_roles) <= 1
+        self._single_role_name = (
+            next(iter(all_roles)) if len(all_roles) == 1 else JobRole.GENERAL.value
+        )
+        unit = line.get_unit() if line else "件"
         daily_default = (
             str(int(line.calculate_daily_output()))
             if line and line.stations
@@ -2669,9 +2752,11 @@ class HrPlanningDialog:
         self.absence_var = tk.StringVar(value="0")
         self.turnover_var = tk.StringVar(value="0")
         self.ramp_var = tk.StringVar(value="90")
+        self.recruit_cost_var = tk.StringVar(value="0")
+        self.training_cost_var = tk.StringVar(value="0")
 
-        _row(0, 0, "目标日产量:", self.target_var,
-             hint="产线每天需要达到的产出数量（单位随产线配置，如件/台/千克）")
+        _row(0, 0, f"目标日产量({unit}):", self.target_var,
+             hint="产线每天需要达到的产出数量（单位随产线配置，如件/台/袋）")
         _row(0, 2, "班次数:", self.shifts_var, padx=(16, 0),
              hint="每天开几个班次，如 1/2/3 班")
         _row(1, 0, "班次时长(小时):", self.shift_hours_var,
@@ -2687,35 +2772,40 @@ class HrPlanningDialog:
         _row(3, 2, "缺勤率(0-1):", self.absence_var, padx=(16, 0),
              hint="日常缺勤比例，用于放大在岗覆盖人数（如 0.1 = 10%）")
         _row(4, 0, "月离职率(0-1):", self.turnover_var,
-             hint="月离职比例，用于估算招聘/培训替换成本")
+             hint="月离职比例，按覆盖编制估算月替换人数；需填写人均招聘费或培训费才会产生月招培成本")
         _row(4, 2, "爬坡天数:", self.ramp_var, padx=(16, 0),
              hint="新员工从入职到满效率所需天数（默认 90 天线性爬坡）")
+        _row(5, 0, "人均招聘费(元/人):", self.recruit_cost_var,
+             hint="每名离职替换人员的一次性招聘费用（默认 0；需配合月离职率 > 0 计入月招培费）")
+        _row(5, 2, "人均培训费(元/人):", self.training_cost_var, padx=(16, 0),
+             hint="每名离职替换人员的一次性培训费用（默认 0；需配合月离职率 > 0 计入月招培费）")
 
+        role_desc = _format_hr_role(self._single_role_name)
         current_label = (
-            "当前全日总编制（人数；留空按 0 计，可用「按当前产线填充」带入）:"
+            f"当前全日总编制（{role_desc}，直接填人数；留空按 0 计，可用「按当前产线填充」带入）:"
             if self._single_role
             else "当前全日总编制（每行 工种:人数；留空按 0 计）:"
         )
         ttk.Label(main, text=current_label).grid(
-            row=5, column=0, columnspan=4, sticky=tk.W, pady=(12, 2)
+            row=6, column=0, columnspan=4, sticky=tk.W, pady=(12, 2)
         )
         self.current_text = tk.Text(main, height=3, width=60)
         style_text_widget(self.current_text, padx=6, pady=4)
-        self.current_text.grid(row=6, column=0, columnspan=4, sticky=tk.EW)
+        self.current_text.grid(row=7, column=0, columnspan=4, sticky=tk.EW)
         hiring_label = (
-            "招聘计划（每行 周,人数，如 1,2；也可写 周,工种,人数）:"
+            f"招聘计划（{role_desc}，每行 周,人数，如 1,2；也可写 周,工种,人数）:"
             if self._single_role
-            else "招聘计划（每行 周,工种,人数，如 1,filling_operator,2）:"
+            else "招聘计划（每行 周,工种,人数，如 1,packaging_operator,2）:"
         )
         ttk.Label(
             main, text=hiring_label
-        ).grid(row=7, column=0, columnspan=4, sticky=tk.W, pady=(8, 2))
+        ).grid(row=8, column=0, columnspan=4, sticky=tk.W, pady=(8, 2))
         self.hiring_text = tk.Text(main, height=3, width=60)
         style_text_widget(self.hiring_text, padx=6, pady=4)
-        self.hiring_text.grid(row=8, column=0, columnspan=4, sticky=tk.EW)
+        self.hiring_text.grid(row=9, column=0, columnspan=4, sticky=tk.EW)
 
         btn_frame = ttk.Frame(main)
-        btn_frame.grid(row=9, column=0, columnspan=4, pady=10, sticky=tk.W)
+        btn_frame.grid(row=10, column=0, columnspan=4, pady=10, sticky=tk.W)
         ttk.Button(
             btn_frame, text="计算", command=self._compute, style="Primary.TButton"
         ).pack(side=tk.LEFT, padx=4)
@@ -2732,77 +2822,141 @@ class HrPlanningDialog:
 
         self.result_text = tk.Text(main, height=14, width=70, state=tk.DISABLED)
         style_text_widget(self.result_text, padx=8, pady=6)
-        self.result_text.grid(row=10, column=0, columnspan=4, sticky=tk.NSEW, pady=(4, 0))
-        main.rowconfigure(10, weight=1)
+        self.result_text.grid(row=11, column=0, columnspan=4, sticky=tk.NSEW, pady=(4, 0))
+        main.rowconfigure(11, weight=1)
         HelpSection(
             main,
             "使用说明",
             "目的：按目标产量估算产线需要的人数、排班与人力成本，"
             "供 HRBP/HR 做预算、招聘与爬坡规划。\n"
             "需求口径：达成目标产量的每班最低岗位人数，乘班次数得到全日岗位编制；"
-            "覆盖编制另外计入缺勤替补，招聘缺口、达产天数和成本采用覆盖编制。"
+            "覆盖编制另外计入缺勤替补，招聘缺口、富余人数、达产天数和成本统一采用覆盖编制。"
             "每工序需求 = 每小时目标 ÷ 单人产能（向上取整）。\n"
             "机台与协同工序受设备/团队能力约束，加人不能越过硬件上限。\n"
             "当前在岗：留空按 0 人计（视为无在岗人员）；"
             "点「按当前产线填充」按每班配置×班次估算全日编制，请核实实际可用人数。\n"
-            "缺口口径：缺口 = 覆盖编制 − 当前在岗 − 已计划到岗，"
+            "缺口口径：缺口 = 覆盖编制 − 当前在岗 − 截至该周已计划到岗，"
             "指“还缺多少人”（累计），不是每周都要招这么多人；"
-            "本周新增 = 较上周的新增缺口。\n"
-            "成本 = 在岗人数 ×（基本工资 + 加班 + 社保福利）。\n"
+            "本周新增 = 较上周的新增缺口；"
+            "一次性招聘建议 = 扣除当前在岗与全部周计划到岗后仍需补齐的人数。\n"
+            "成本 = 覆盖编制（含缺勤） ×（基本工资 + 加班 + 社保福利）；"
+            "月总成本另计入月离职替换招培费（需填写月离职率与人均招聘/培训费）。\n"
             "术语：UPPH=每人每小时产出；缺勤率/离职率/爬坡天数见字段提示。\n"
             "结果仅供规划参考，不构成用工承诺。",
-        ).grid(row=11, column=0, columnspan=4, sticky=tk.W, pady=(8, 0))
+        ).grid(row=12, column=0, columnspan=4, sticky=tk.W, pady=(8, 0))
 
     def _parse_current(self) -> Dict[str, int]:
         result: Dict[str, int] = {}
         raw = self.current_text.get("1.0", tk.END).strip()
-        if raw and ":" not in raw and "," not in raw and "\n" not in raw:
-            return {"general": int(raw.strip())}
-        for line in raw.splitlines():
-            line = line.strip()
-            if not line:
+        if not raw:
+            return result
+        normalized_raw = raw.replace("：", ":").replace("，", ",")
+        if (":" not in normalized_raw
+                and "," not in normalized_raw
+                and "\n" not in normalized_raw):
+            if not self._is_single_role():
+                raise ValueError(
+                    "当前产线包含多个工种，当前全日总编制请按每行「工种:人数」填写"
+                )
+            count = parse_int_field(normalized_raw, "当前全日总编制")
+            if count < 0:
+                raise ValueError("「当前全日总编制」人数不能为负数")
+            return {self._resolve_default_role(): count}
+        for line_no, raw_line in enumerate(raw.splitlines(), 1):
+            text = raw_line.strip()
+            if not text:
                 continue
-            if ":" in line:
-                role, count = line.split(":", 1)
-            elif "," in line:
-                role, count = line.split(",", 1)
+            normalized = text.replace("：", ":").replace("，", ",")
+            if ":" in normalized:
+                parts = normalized.split(":")
+            elif "," in normalized:
+                parts = normalized.split(",")
             else:
-                continue
-            result[role.strip()] = int(count.strip())
+                raise ValueError(
+                    f"当前全日总编制第 {line_no} 行格式无效：「{text}」，"
+                    f"请使用「工种:人数」格式"
+                )
+            if len(parts) != 2:
+                raise ValueError(
+                    f"当前全日总编制第 {line_no} 行格式无效：「{text}」，"
+                    f"请使用「工种:人数」格式"
+                )
+            role = self._normalize_role(parts[0], f"当前全日总编制第 {line_no} 行")
+            count = parse_int_field(
+                parts[1], f"当前全日总编制第 {line_no} 行人数"
+            )
+            if count < 0:
+                raise ValueError(f"当前全日总编制第 {line_no} 行人数不能为负数")
+            if role in result:
+                raise ValueError(
+                    f"当前全日总编制第 {line_no} 行工种「{role}」重复，请合并为一行"
+                )
+            result[role] = count
         return result
 
     def _parse_hiring(self):
         result = []
-        for line in self.hiring_text.get("1.0", tk.END).strip().splitlines():
-            line = line.strip()
-            if not line:
+        raw = self.hiring_text.get("1.0", tk.END).strip()
+        if not raw:
+            return result
+        for line_no, raw_line in enumerate(raw.splitlines(), 1):
+            text = raw_line.strip()
+            if not text:
                 continue
-            parts = [p.strip() for p in line.replace("，", ",").split(",")]
+            parts = [p.strip() for p in text.replace("，", ",").split(",")]
             if len(parts) == 2:
-                result.append((int(parts[0]), "general", int(parts[1])))
-                continue
-            if len(parts) != 3:
-                continue
-            result.append((int(parts[0]), parts[1], int(parts[2])))
+                if not self._is_single_role():
+                    raise ValueError(
+                        f"招聘计划第 {line_no} 行缺少工种：多工种产线请使用「周,工种,人数」格式"
+                    )
+                week = parse_int_field(parts[0], f"招聘计划第 {line_no} 行到岗周")
+                role = self._resolve_default_role()
+                count = parse_int_field(parts[1], f"招聘计划第 {line_no} 行计划人数")
+            elif len(parts) == 3:
+                week = parse_int_field(parts[0], f"招聘计划第 {line_no} 行到岗周")
+                role = self._normalize_role(parts[1], f"招聘计划第 {line_no} 行")
+                count = parse_int_field(parts[2], f"招聘计划第 {line_no} 行计划人数")
+            else:
+                fmt = "周,人数 或 周,工种,人数" if self._is_single_role() else "周,工种,人数"
+                raise ValueError(
+                    f"招聘计划第 {line_no} 行格式无效：「{text}」，请使用「{fmt}」格式"
+                )
+            if week < 1:
+                raise ValueError(f"招聘计划第 {line_no} 行到岗周必须为正整数")
+            if count < 0:
+                raise ValueError(f"招聘计划第 {line_no} 行计划人数不能为负数")
+            result.append((week, role, count))
         return result
 
     def _compute(self) -> bool:
         try:
-            target = float(self.target_var.get())
-            shifts = int(self.shifts_var.get())
-            shift_hours = float(self.shift_hours_var.get())
-            break_minutes = float(self.break_var.get())
-            overtime = float(self.overtime_var.get())
-            wage = float(self.wage_var.get())
-            social = float(self.social_var.get())
-            absence = float(self.absence_var.get())
-            turnover = float(self.turnover_var.get())
-            ramp_days = int(self.ramp_var.get())
+            target = parse_float_field(self.target_var.get(), "目标日产量")
+            shifts = parse_int_field(self.shifts_var.get(), "班次数")
+            shift_hours = parse_float_field(self.shift_hours_var.get(), "班次时长")
+            break_minutes = parse_float_field(self.break_var.get(), "休息时间")
+            overtime = parse_float_field(self.overtime_var.get(), "加班时长")
+            wage = parse_float_field(self.wage_var.get(), "时薪")
+            social = parse_float_field(self.social_var.get(), "社保/福利比例")
+            absence = parse_float_field(self.absence_var.get(), "缺勤率")
+            turnover = parse_float_field(self.turnover_var.get(), "月离职率")
+            ramp_days = parse_int_field(self.ramp_var.get(), "爬坡天数")
+            recruit_cost_var = getattr(self, "recruit_cost_var", None)
+            training_cost_var = getattr(self, "training_cost_var", None)
+            recruit_cost = (
+                parse_float_field(recruit_cost_var.get(), "人均招聘费")
+                if recruit_cost_var is not None
+                else 0.0
+            )
+            training_cost = (
+                parse_float_field(training_cost_var.get(), "人均培训费")
+                if training_cost_var is not None
+                else 0.0
+            )
 
             if target <= 0:
                 messagebox.showerror("错误", "目标日产量必须大于 0")
                 return False
-            if shift_hours <= 0 or break_minutes >= shift_hours * 60:
+            if shift_hours <= 0 or break_minutes < 0 or break_minutes >= shift_hours * 60:
                 messagebox.showerror("错误", "班次时长/休息时间不合理")
                 return False
 
@@ -2815,11 +2969,14 @@ class HrPlanningDialog:
             cost = LaborCostConfig(
                 base_hourly_wage=wage,
                 social_insurance_rate=social,
+                recruitment_cost_per_head=recruit_cost,
+                training_cost_per_head=training_cost,
                 absence_rate=absence,
                 monthly_turnover_rate=turnover,
             )
             learning = LearningCurveConfig(ramp_days=ramp_days)
             current = self._parse_current()
+            hiring_plan = self._parse_hiring()
             self.summary = build_hr_summary(
                 self.line,
                 target,
@@ -2827,7 +2984,7 @@ class HrPlanningDialog:
                 cost,
                 learning,
                 current,
-                self._parse_hiring(),
+                hiring_plan,
             )
             self._render()
             self._open_result_table()
@@ -2840,16 +2997,16 @@ class HrPlanningDialog:
         """按当前产线在岗配置填充（V3.3）"""
         if self.line:
             try:
-                shifts = int(self.shifts_var.get())
+                shifts = parse_int_field(self.shifts_var.get(), "班次数")
                 if shifts < 1:
-                    raise ValueError()
-            except ValueError:
-                messagebox.showerror("班次无效", "请先输入正整数班次数。")
+                    raise ValueError("「班次数」必须为大于 0 的整数")
+            except ValueError as e:
+                messagebox.showerror("班次无效", str(e))
                 return
             self.current_text.delete("1.0", tk.END)
             current = {role: count * shifts
                        for role, count in current_headcount_by_role(self.line).items()}
-            if self._single_role:
+            if self._is_single_role():
                 self.current_text.insert("1.0", str(sum(current.values())))
             else:
                 self.current_text.insert(
@@ -2863,6 +3020,8 @@ class HrPlanningDialog:
             return
         s = self.summary
         c = s["costs"]
+        line = getattr(self, "line", None)
+        unit = s.get("unit") or (line.get_unit() if line else "件")
         rows = []
         rows.append({"category": "可行性", "item": "目标约束",
                      "value": "可行" if s.get("feasible", True) else "不可行"})
@@ -2876,44 +3035,38 @@ class HrPlanningDialog:
                      "value": f"{s['covered_headcount']} 人"})
         rows.append({
             "category": "计算口径",
-            "item": f"目标日产量 {s['daily_target']:.0f} ÷ 有效工时 "
+            "item": f"目标日产量 {s['daily_target']:.0f} {unit} ÷ 有效工时 "
                     f"{s['effective_hours_per_day']:.1f}h",
-            "value": f"每小时需求 {s['required_hourly']:.2f}",
+            "value": f"每小时需求 {s['required_hourly']:.2f} {unit}/h",
         })
         for d in s["station_derivation"]:
             rows.append({
                 "category": "计算明细",
                 "item": (
                     f"{d['name']}{'（瓶颈）' if d['is_bottleneck'] else ''}："
-                    f"配置 {d['configured']} 人 / 工序能力 {d['capacity']}/h"
-                    f"（单件耗时 {d['process_time']}s × OEE {d['oee']} × "
-                    f"效率 {d['efficiency']} × 切换{d['changeover_minutes']}min）"
+                    f"配置 {d['configured']} 人 / 工序能力 {d['capacity']} {unit}/h"
+                    f"（{_format_hr_station_params(d)}）"
                 ),
                 "value": f"每班需求 {d['needed']} 人",
             })
-        if self._single_role:
+        for role, count in s["headcount_by_role"].items():
             rows.append({
                 "category": "全日总编制",
-                "item": "通用（合计）",
-                "value": f"{s['total_headcount']} 人",
+                "item": _format_hr_role(role),
+                "value": f"{count} 人",
             })
-        else:
-            for role, count in s["headcount_by_role"].items():
-                rows.append({
-                    "category": "全日总编制",
-                    "item": role,
-                    "value": f"{count} 人",
-                })
-            for role, count in s["covered_headcount_by_role"].items():
-                rows.append({
-                    "category": "全天覆盖编制（含缺勤）",
-                    "item": role,
-                    "value": f"{count} 人",
-                })
-            for role, count in s["current_headcount"].items():
-                rows.append({
-                    "category": "当前在岗", "item": role, "value": f"{count} 人"
-                })
+        for role, count in s["covered_headcount_by_role"].items():
+            rows.append({
+                "category": "全天覆盖编制（含缺勤）",
+                "item": _format_hr_role(role),
+                "value": f"{count} 人",
+            })
+        for role, count in s["current_headcount"].items():
+            rows.append({
+                "category": "当前在岗",
+                "item": _format_hr_role(role),
+                "value": f"{count} 人",
+            })
         rows.append({
             "category": "当前在岗", "item": "在岗合计",
             "value": f"{s['current_total']} 人",
@@ -2924,7 +3077,7 @@ class HrPlanningDialog:
         })
         rows.append({
             "category": "招聘缺口",
-            "item": "一次性招聘建议（若需补齐）",
+            "item": "一次性招聘建议（扣除全部计划到岗）",
             "value": f"{s['one_time_hiring']} 人",
         })
         rows.append({
@@ -2935,9 +3088,12 @@ class HrPlanningDialog:
             {"category": "成本", "item": "在岗覆盖人数（含缺勤）",
              "value": f"{c['covered_headcount']} 人"},
             {"category": "成本", "item": "日人力成本", "value": f"{c['daily_labor_cost']} 元"},
+            {"category": "成本", "item": "月人力成本", "value": f"{c['monthly_labor_cost']} 元"},
+            {"category": "成本", "item": "月招聘/培训成本",
+             "value": f"{c['monthly_recruit_training']} 元"},
             {"category": "成本", "item": "月总成本", "value": f"{c['monthly_total']} 元"},
             {"category": "成本", "item": "单位人力成本",
-             "value": f"{c['per_unit_labor_cost']} 元/单位"},
+             "value": _format_hr_unit_cost(c.get("per_unit_labor_cost"), unit)},
             {"category": "达产", "item": "覆盖编制达产天数",
              "value": f"{s['days_to_full']} 天" if s['days_to_full'] is not None
              else "无法达成 / 尚需到岗计划"},
@@ -2962,10 +3118,12 @@ class HrPlanningDialog:
     def _render(self) -> None:
         s = self.summary
         c = s["costs"]
+        line = getattr(self, "line", None)
+        unit = s.get("unit") or (line.get_unit() if line else "件")
         lines = [
-            f"目标日产量：{s['daily_target']:.0f}　"
+            f"目标日产量：{s['daily_target']:.0f} {unit}　"
             f"每日有效工时：{s['effective_hours_per_day']:.1f} 小时　"
-            f"每小时需求：{s['required_hourly']:.2f}",
+            f"每小时需求：{s['required_hourly']:.2f} {unit}/h",
             "",
             "【计算明细】",
             "产能按工序模式计算；机台看台数，协同团队不按人数线性放大。",
@@ -2980,35 +3138,33 @@ class HrPlanningDialog:
         ]
         lines += [
             f"  {d['name']}{'（瓶颈）' if d['is_bottleneck'] else ''}："
-            f"单件耗时{d['process_time']}s×OEE{d['oee']}×效率{d['efficiency']}"
-            f"×切换{d['changeover_minutes']}min → 产能 {d['capacity']}/h，"
-            f"当前人均 {d['per_head']}/h（非扩编增益） → 每班需求 {d['needed']} 人"
+            f"{_format_hr_station_params(d)} → 产能 {d['capacity']} {unit}/h，"
+            f"当前人均 {d['per_head']} {unit}/h（非扩编增益） → 每班需求 {d['needed']} 人"
             for d in s["station_derivation"]
         ]
         lines += [
             "",
             "【全日总编制（按目标反推，跨班人员不重复上岗）】",
         ]
-        if self._single_role:
-            lines.append(f"  通用（合计）：{s['total_headcount']} 人")
-        else:
-            lines += [
-                f"  {role}: {n} 人" for role, n in s["headcount_by_role"].items()
-            ]
-            lines.append(f"总人数：{s['total_headcount']} 人")
+        lines += [
+            f"  {_format_hr_role(role)}: {n} 人"
+            for role, n in s["headcount_by_role"].items()
+        ]
+        lines.append(f"总人数：{s['total_headcount']} 人")
         lines += ["", "【全天覆盖编制（含缺勤）】"]
-        lines += [f"  {role}: {count} 人"
+        lines += [f"  {_format_hr_role(role)}: {count} 人"
                   for role, count in s["covered_headcount_by_role"].items()]
         lines += [
             "",
             "【当前在岗（按产线配置）】",
         ]
-        if self._single_role:
-            lines.append(f"  通用（合计）：{s['current_total']} 人")
-        else:
+        if s["current_headcount"]:
             lines += [
-                f"  {role}: {n} 人" for role, n in s["current_headcount"].items()
+                f"  {_format_hr_role(role)}: {n} 人"
+                for role, n in s["current_headcount"].items()
             ]
+        else:
+            lines.append("  （未填写，按 0 人计）")
         lines.append(
             f"在岗合计：{s['current_total']} 人　"
             f"初始缺口（覆盖编制−在岗）：{s['initial_gap']} 人　"
@@ -3019,8 +3175,10 @@ class HrPlanningDialog:
             "【成本测算】",
             f"  在岗覆盖人数（含缺勤）：{c['covered_headcount']} 人",
             f"  日人力成本：{c['daily_labor_cost']} 元",
+            f"  月人力成本：{c['monthly_labor_cost']} 元",
+            f"  月招聘/培训成本：{c['monthly_recruit_training']} 元",
             f"  月总成本：{c['monthly_total']} 元",
-            f"  单位人力成本：{c['per_unit_labor_cost']} 元/单位",
+            f"  单位人力成本：{_format_hr_unit_cost(c.get('per_unit_labor_cost'), unit)}",
             "",
             "【招聘缺口（前 12 周）】",
             "口径：缺口=截至该周末还缺的人数（累计）；"
@@ -3034,7 +3192,7 @@ class HrPlanningDialog:
         lines += [
             "",
             f"【一次性招聘建议】{s['one_time_hiring']} 人"
-            f"（按首周一次性补齐，之后无新增则无需重复招聘）",
+            f"（扣除当前在岗及全部周计划到岗后仍需补齐的人数）",
             f"【覆盖编制达产天数】约 {s['days_to_full']} 天" if s['days_to_full'] is not None
             else "【覆盖编制达产天数】无法达成 / 尚需到岗计划，请检查约束和招聘计划",
         ]

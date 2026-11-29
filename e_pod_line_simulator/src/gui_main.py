@@ -1150,8 +1150,8 @@ class MainWindow:
         """分析菜单 - 人力规划（V3.2，面向 HRBP/HR）"""
         if not self._supports_station_analysis():
             return
-        if self.production_line is None:
-            messagebox.showwarning("警告", "没有可规划的产线，请先新建或打开产线")
+        if self.production_line is None or not self.production_line.stations:
+            messagebox.showwarning("警告", "没有可规划的产线工序，请先新建、打开产线或添加工序")
             return
         HrPlanningDialog(self.root, self.production_line)
         self.status_bar.config(text="人力规划完成")

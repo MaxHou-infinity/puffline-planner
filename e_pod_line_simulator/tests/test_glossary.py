@@ -31,6 +31,9 @@ def test_glossary_text_output():
     assert "它不是工序编辑器里的 OEE 输入" in text
     assert "修改请用 Excel 模板再导入" in text
     assert "机台节拍" in text and "质量门" in text
+    assert "按首周缺口一次性补齐" not in text
+    assert "达到目标日产量所需的天数" not in text
+    assert "覆盖编制（含缺勤）" in text
 
 
 def test_glossary_dialog_class_available():

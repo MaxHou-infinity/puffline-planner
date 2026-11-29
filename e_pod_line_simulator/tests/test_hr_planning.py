@@ -310,3 +310,108 @@ def test_role_shortage_is_not_hidden_by_total_excess_in_summary():
     assert summary['one_time_hiring'] == 0
     assert summary['days_to_full'] == 12
     assert summary['feasible']
+
+
+def test_ceil_tolerance_at_exact_full_load_and_absence_boundary():
+    line = ProductionLine("边界测试", shift_hours=8, break_minutes=60)
+    line.add_station(Station(
+        "s01", "装配", 25.0, 1,
+        oee=0.85, efficiency=0.95, changeover_time=30,
+    ))
+    shift = ShiftPlan(shifts_per_day=3, shift_hours=8, break_minutes=60)
+    # 3 班精确日产能 2267.46，目标恰好满负荷时不应因浮点误差多算 1 人
+    assert required_headcount_by_station(line, 2267.46, shift)["s01"] == 1
+    assert required_headcount_by_station(line, 2268.0, shift)["s01"] == 2
+
+    # 22 / (1 - 0.12) = 25，不应因浮点误差跳为 26
+    cost = LaborCostConfig(absence_rate=0.12)
+    direct = calculate_labor_costs(line, 22, ShiftPlan(), cost)
+    assert direct["covered_headcount"] == 25
+    by_role = calculate_labor_costs(
+        line, 22, ShiftPlan(), cost,
+        headcount_by_role_per_shift={"general": 22},
+    )
+    assert by_role["covered_headcount"] == 25
+    assert by_role["covered_headcount_by_role"] == {"general": 25}
+
+    # 100 * 0.14 = 14.000000000000002，不应多算 1 名替换人数
+    turnover_cost = calculate_labor_costs(
+        line, 100, ShiftPlan(),
+        LaborCostConfig(
+            monthly_turnover_rate=0.14,
+            recruitment_cost_per_head=100.0,
+        ),
+    )
+    assert turnover_cost["monthly_recruit_training"] == pytest.approx(1400.0)
+
+
+def test_hr_rejects_nan_inf_and_negative_recruit_training_costs():
+    line = make_assembly_line()
+    for bad_shift in (
+        ShiftPlan(shift_hours=float("nan")),
+        ShiftPlan(shift_hours=float("inf")),
+        ShiftPlan(break_minutes=float("nan")),
+        ShiftPlan(overtime_hours_per_shift=float("nan")),
+    ):
+        with pytest.raises(ValueError, match="班次"):
+            required_headcount_by_station(line, 420, bad_shift)
+
+    for bad_cost in (
+        LaborCostConfig(recruitment_cost_per_head=-100.0),
+        LaborCostConfig(training_cost_per_head=-1.0),
+        LaborCostConfig(base_hourly_wage=float("nan")),
+        LaborCostConfig(social_insurance_rate=float("inf")),
+        LaborCostConfig(recruitment_cost_per_head=float("nan")),
+    ):
+        with pytest.raises(ValueError):
+            calculate_labor_costs(line, 2, ShiftPlan(), bad_cost)
+
+    for bad_learning in (
+        LearningCurveConfig(start_efficiency=float("nan")),
+        LearningCurveConfig(target_efficiency=1.5),
+        LearningCurveConfig(ramp_days=-1),
+    ):
+        with pytest.raises(ValueError, match="爬坡"):
+            build_hr_summary(
+                line, 420, ShiftPlan(), LaborCostConfig(), bad_learning,
+                {"general": 1}, [],
+            )
+
+
+def test_hr_bottleneck_uses_planning_capacity_not_runtime_state():
+    line = ProductionLine("换型瓶颈测试", shift_hours=8, break_minutes=60)
+    st_a = Station(
+        "s01", "工序A", 36.0, 1,
+        oee=1.0, efficiency=1.0, changeover_time=0,
+    )
+    st_a.wip_count = 50
+    st_a.current_status = "blocked"
+    st_b = Station(
+        "s02", "工序B", 32.0, 1,
+        oee=1.0, efficiency=1.0, changeover_time=120,
+    )
+    line.add_station(st_a)
+    line.add_station(st_b)
+
+    summary = build_hr_summary(
+        line, 500, ShiftPlan(shifts_per_day=1, shift_hours=8, break_minutes=60),
+        LaborCostConfig(), LearningCurveConfig(), {"general": 2}, [],
+    )
+    by_name = {d["name"]: d for d in summary["station_derivation"]}
+    assert by_name["工序B"]["capacity"] < by_name["工序A"]["capacity"]
+    assert by_name["工序B"]["is_bottleneck"] is True
+    assert by_name["工序A"]["is_bottleneck"] is False
+
+
+def test_hr_summary_carries_unit_and_integer_per_shift_coverage():
+    line = make_assembly_line(worker_count=2)
+    line.output_unit = "台"
+    summary = build_hr_summary(
+        line, 840, ShiftPlan(shifts_per_day=2),
+        LaborCostConfig(absence_rate=0.2), LearningCurveConfig(),
+        {"general": 4}, [],
+    )
+    assert summary["unit"] == "台"
+    assert isinstance(summary["covered_headcount_per_shift"], int)
+    assert isinstance(summary["costs"]["covered_headcount_per_shift"], int)
+    assert summary["covered_headcount_per_shift"] == 2

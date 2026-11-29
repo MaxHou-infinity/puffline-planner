@@ -185,3 +185,116 @@ def test_pdf_keeps_changeover_request_actual_start_and_end(tmp_path, monkeypatch
     assert export_pdf(result, str(tmp_path / 'changeover.pdf'))
     for expected in ('申请(分)', '开始(分)', '结束(分)', '1.50', '2.00', '3.00', 'completed'):
         assert expected in table_text
+
+
+def test_export_hr_report_headers_visible_widths_and_machine_columns(tmp_path):
+    from openpyxl import load_workbook
+    from src.hr_planning import (
+        LaborCostConfig,
+        LearningCurveConfig,
+        ShiftPlan,
+        build_hr_summary,
+    )
+    from src.models import create_pouch_line
+
+    line = create_pouch_line()
+    summary = build_hr_summary(
+        line,
+        5000,
+        ShiftPlan(shifts_per_day=1, shift_hours=8, break_minutes=60),
+        LaborCostConfig(),
+        LearningCurveConfig(ramp_days=30),
+        current={"packaging_operator": 5, "qc_technician": 1},
+        hiring_plan=[],
+    )
+    xlsx = str(tmp_path / "hr_pouch.xlsx")
+    assert export_hr_report(summary, xlsx) is True
+
+    wb = load_workbook(xlsx)
+    expected_sheets = ["概览", "计算明细", "人力需求", "当前在岗", "成本", "招聘缺口"]
+    assert wb.sheetnames == expected_sheets
+    for sheet_name in expected_sheets:
+        ws = wb[sheet_name]
+        for cell in ws[1]:
+            assert cell.font.bold is True
+            assert cell.font.color.rgb.endswith("FFFFFF")
+            assert cell.fill.fill_type == "solid"
+            assert cell.fill.start_color.rgb.endswith("1F2329")
+            width = ws.column_dimensions[cell.column_letter].width
+            assert width is not None and width >= 8
+
+    # 人力需求 4 列均配置了明确列宽
+    role_ws = wb["人力需求"]
+    assert role_ws.max_column == 4
+    for col_letter in ("A", "B", "C", "D"):
+        assert role_ws.column_dimensions[col_letter].width >= 12
+
+    # 计算明细含机台数列且带单位
+    detail_ws = wb["计算明细"]
+    headers = [c.value for c in detail_ws[1]]
+    assert "机台数" in headers
+    assert "工序产能(袋/h)" in headers
+    machine_col = headers.index("机台数") + 1
+    machine_values = [
+        detail_ws.cell(row=r, column=machine_col).value
+        for r in range(2, detail_ws.max_row + 1)
+    ]
+    assert 2 in machine_values
+
+    # 概览与成本表带产出单位「袋」
+    overview_labels = [row[0].value for row in wb["概览"].iter_rows(min_row=2)]
+    assert "目标日产量(袋)" in overview_labels
+    cost_labels = [row[0].value for row in wb["成本"].iter_rows(min_row=2)]
+    assert "单位人力成本(元/袋)" in cost_labels
+    wb.close()
+
+
+def test_export_hr_infeasible_renders_uncomputable_not_none(tmp_path, monkeypatch):
+    from openpyxl import load_workbook
+    from reportlab.platypus import SimpleDocTemplate, Table
+    from src.hr_planning import (
+        LaborCostConfig,
+        LearningCurveConfig,
+        ShiftPlan,
+        build_hr_summary,
+    )
+    from src.models import create_pouch_line
+
+    line = create_pouch_line()
+    summary = build_hr_summary(
+        line,
+        1000000,
+        ShiftPlan(shifts_per_day=1, shift_hours=8, break_minutes=60),
+        LaborCostConfig(monthly_turnover_rate=0.2, recruitment_cost_per_head=500),
+        LearningCurveConfig(ramp_days=30),
+        current={},
+        hiring_plan=[],
+    )
+    assert summary["costs"]["per_unit_labor_cost"] is None
+
+    xlsx = str(tmp_path / "hr_infeasible.xlsx")
+    assert export_hr_report(summary, xlsx) is True
+    wb = load_workbook(xlsx)
+    cost_map = {row[0].value: row[1].value for row in wb["成本"].iter_rows(min_row=2)}
+    assert cost_map["单位人力成本(元/袋)"] == "不可计算"
+    wb.close()
+
+    table_text = []
+    original_build = SimpleDocTemplate.build
+
+    def inspect_build(document, story, *args, **kwargs):
+        for item in story:
+            if isinstance(item, Table):
+                table_text.extend(
+                    cell.getPlainText() if hasattr(cell, "getPlainText") else str(cell)
+                    for row in item._cellvalues for cell in row
+                )
+        return original_build(document, story, *args, **kwargs)
+
+    monkeypatch.setattr(SimpleDocTemplate, "build", inspect_build)
+    pdf = str(tmp_path / "hr_infeasible.pdf")
+    assert export_hr_pdf(summary, pdf) is True
+    assert "不可计算" in table_text
+    assert "None" not in table_text
+    assert any("元/袋" in t for t in table_text)
+    assert any("月招聘/培训(元)" in t for t in table_text)
